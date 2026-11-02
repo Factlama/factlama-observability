@@ -213,6 +213,23 @@ class TelemetryStore(Protocol):
         failure, same as every other method here."""
         ...
 
+    async def count_pending_evaluation_links(self, *, now: datetime) -> int:
+        """OBS-11: a global (never tenant-scoped -- this is an
+        operational health signal for `/metrics`, not a tenant-facing
+        read) count of `evaluation_links` genuinely still `PENDING` --
+        the real "pending work" backlog ADR-021's lazy-expiry design
+        produces, distinct from `obs_reconciliation_expired_total`'s
+        count of transitions that already happened. Matches
+        `storage.correlation.apply_lazy_expiry`'s own boundary exactly: a
+        row whose stored `state` still reads `PENDING` but whose
+        `expires_at` has already passed is stale, not pending, and must
+        not be counted here even though no read has touched it yet to
+        flip it.
+
+        Raises `storage.errors.StorageUnavailableError` on a durable-store
+        failure, same as every other method here."""
+        ...
+
     async def aggregate_spans(
         self, tenant: TenantContext, *, since: datetime, until: datetime
     ) -> SpanOverviewAggregate:

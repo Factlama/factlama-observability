@@ -1883,6 +1883,30 @@ class PostgresTelemetryStore(TelemetryStore):
             evaluation_state=EvaluationState(evaluation_state),
         )
 
+    async def count_pending_evaluation_links(self, *, now: datetime) -> int:
+        # Matches `storage.correlation.apply_lazy_expiry`'s own boundary
+        # exactly (`now >= expires_at` flips to RECONCILIATION_EXPIRED,
+        # so a link is still genuinely pending only while `now <
+        # expires_at`) -- a stale `state == PENDING` row whose deadline
+        # already passed must not inflate this count just because no
+        # read has touched it yet to flip it.
+        try:
+            async with self._engine.begin() as conn:
+                count = await conn.scalar(
+                    select(func.count()).where(
+                        evaluation_links.c.state == PENDING,
+                        or_(
+                            evaluation_links.c.expires_at.is_(None),
+                            evaluation_links.c.expires_at > now,
+                        ),
+                    )
+                )
+        except (SQLAlchemyError, OSError, PostgresError) as exc:
+            raise StorageUnavailableError(
+                f"could not count pending evaluation links: {exc}"
+            ) from exc
+        return count or 0
+
     async def aggregate_spans(
         self, tenant: TenantContext, *, since: datetime, until: datetime
     ) -> SpanOverviewAggregate:

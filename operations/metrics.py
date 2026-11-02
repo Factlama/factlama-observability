@@ -18,7 +18,9 @@ labels") -- a label value's cardinality is bounded by this process's own
 route table, not by how much traffic it has served.
 """
 
+import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from time import monotonic
 
 from fastapi import FastAPI, Request, Response
@@ -32,6 +34,8 @@ from prometheus_client import (
 )
 
 RequestHandler = Callable[[Request], Awaitable[Response]]
+
+logger = logging.getLogger(__name__)
 
 
 def install_metrics(app: FastAPI, *, build_version: str) -> CollectorRegistry:
@@ -68,6 +72,34 @@ def install_metrics(app: FastAPI, *, build_version: str) -> CollectorRegistry:
         registry=registry,
     )
     build_info.labels(version=build_version).set(1)
+
+    # OBS-11: this process has no queue in the literal sense -- saturation
+    # is rejected immediately with 429/503, never buffered
+    # (LOW_LEVEL_IMPLEMENTATION.md: "reject... rather than growing an
+    # unbounded queue"). These two gauges are the real backpressure/
+    # backlog signals this architecture actually has: how close the
+    # in-flight request count is to its own admission limit, and how
+    # much genuinely still-PENDING reconciliation work exists right now
+    # (distinct from `obs_reconciliation_expired_total`'s count of
+    # transitions that already happened). Read live at scrape time, not
+    # cached -- consistent with this project's "no scheduler, compute
+    # lazily at read time" convention (ADR-021's own lazy expiry).
+    concurrent_requests = Gauge(
+        "obs_concurrent_requests",
+        "In-flight requests against this process's own global admission limit "
+        "(operations.concurrency.ConcurrencyLimiter), read live at scrape time.",
+        registry=registry,
+    )
+    pending_evaluation_links = Gauge(
+        "obs_pending_evaluation_links",
+        "Evaluation-links genuinely still PENDING right now (excludes links whose "
+        "deadline has passed but no read has yet touched them to flip the stored "
+        "state) -- the real reconciliation backlog, distinct from "
+        "obs_reconciliation_expired_total's count of past transitions. Unset "
+        "(reports 0) if this process has no durable storage backend wired up "
+        "yet, or on a storage-outage scrape, rather than raising out of /metrics.",
+        registry=registry,
+    )
 
     def record_storage_readiness(ready: bool) -> None:
         storage_up.set(1 if ready else 0)
@@ -115,7 +147,24 @@ def install_metrics(app: FastAPI, *, build_version: str) -> CollectorRegistry:
         ).inc()
         return response
 
-    async def metrics_endpoint() -> Response:
+    async def metrics_endpoint(request: Request) -> Response:
+        limiter = getattr(request.app.state, "concurrency_limiter", None)
+        if limiter is not None:
+            concurrent_requests.set(limiter.current())
+
+        store = getattr(request.app.state, "telemetry_store", None)
+        if store is not None:
+            # A storage outage must not take /metrics down with it --
+            # every other gauge here still reports its own last-known
+            # value on this scrape.
+            try:
+                count = await store.count_pending_evaluation_links(now=datetime.now(timezone.utc))
+                pending_evaluation_links.set(count)
+            except Exception:
+                logger.warning(
+                    "failed to refresh obs_pending_evaluation_links this scrape", exc_info=True
+                )
+
         return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
     app.add_api_route("/metrics", metrics_endpoint, methods=["GET"])

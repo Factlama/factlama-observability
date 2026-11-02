@@ -70,6 +70,12 @@ dev = [
     # testcontainers launches/tears down a throwaway Postgres via the local
     # Docker daemon already present on GitHub Actions ubuntu-latest runners.
     "testcontainers[postgres]>=4.0.0",
+    # EPIC-03 (2026-11-01): validates the real producer's own JSON output
+    # against contracts/v0.1's JSON Schema -- the same library and $ref-
+    # resolution pattern factlama-reliability's test_wire_output_schema.py
+    # already uses for VerificationResult/ReliabilityEvent.
+    "jsonschema>=4.20",
+    "types-jsonschema>=4.20",
 ]
 api = [
     "fastapi>=0.109.0",

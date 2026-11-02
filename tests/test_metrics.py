@@ -5,6 +5,8 @@ thin smoke test proving their own app actually calls this module, not a
 second copy of this module's own logic.
 """
 
+from datetime import datetime
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -80,6 +82,62 @@ def test_storage_up_reflects_the_most_recent_recorded_readiness() -> None:
 
     app.state.record_storage_readiness(False)
     assert "obs_storage_up 0.0" in client.get("/metrics").text
+
+
+class _FakeLimiter:
+    def __init__(self, in_flight: int) -> None:
+        self._in_flight = in_flight
+
+    def current(self) -> int:
+        return self._in_flight
+
+
+class _FakeStoreWithPendingCount:
+    def __init__(self, count: int) -> None:
+        self._count = count
+
+    async def count_pending_evaluation_links(self, *, now: datetime) -> int:
+        return self._count
+
+
+class _FakeStoreThatFails:
+    async def count_pending_evaluation_links(self, *, now: datetime) -> int:
+        raise RuntimeError("simulated storage outage")
+
+
+def test_concurrent_requests_reads_the_wired_limiter() -> None:
+    app = _build_app()
+    app.state.concurrency_limiter = _FakeLimiter(3)
+    client = TestClient(app)
+    assert "obs_concurrent_requests 3.0" in client.get("/metrics").text
+
+
+def test_concurrent_requests_defaults_to_zero_when_no_limiter_is_wired() -> None:
+    client = TestClient(_build_app())
+    assert "obs_concurrent_requests 0.0" in client.get("/metrics").text
+
+
+def test_pending_evaluation_links_reads_the_wired_store() -> None:
+    app = _build_app()
+    app.state.telemetry_store = _FakeStoreWithPendingCount(7)
+    client = TestClient(app)
+    assert "obs_pending_evaluation_links 7.0" in client.get("/metrics").text
+
+
+def test_pending_evaluation_links_defaults_to_zero_when_no_store_is_wired() -> None:
+    client = TestClient(_build_app())
+    assert "obs_pending_evaluation_links 0.0" in client.get("/metrics").text
+
+
+def test_pending_evaluation_links_scrape_survives_a_storage_outage() -> None:
+    """A failed refresh must not take `/metrics` itself down -- every
+    other gauge on this same scrape still has to report."""
+    app = _build_app()
+    app.state.telemetry_store = _FakeStoreThatFails()
+    client = TestClient(app)
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "obs_pending_evaluation_links 0.0" in response.text
 
 
 def test_two_installations_do_not_share_a_registry() -> None:

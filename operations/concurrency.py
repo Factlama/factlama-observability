@@ -34,6 +34,13 @@ class ConcurrencyLimiter:
         async with self._lock:
             self._in_flight -= 1
 
+    def current(self) -> int:
+        """OBS-11: a point-in-time read for `/metrics`' own gauge, not a
+        decision input -- callers needing the authoritative count for an
+        admission decision use `try_enter`, which is itself the lock-
+        guarded truth; this is a best-effort snapshot, fine for a scrape."""
+        return self._in_flight
+
 
 class PerTenantConcurrencyLimiter:
     """R5 (review-evidence/g6-coverage-review-2026-10-25): `ConcurrencyLimiter`
