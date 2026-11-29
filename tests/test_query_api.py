@@ -18,6 +18,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from lifecycle.authority.operators import (
+    OperatorContext,
+    OperatorCredentialStore,
+    OperatorPermission,
+)
+from lifecycle.records import TenantOffboardingReceipt
 from operations.concurrency import ConcurrencyLimiter, PerTenantConcurrencyLimiter
 from operations.tenant_credentials import TenantCredentialStore
 from query.api.app import app, authenticate, get_storage_readiness, get_telemetry_store
@@ -26,7 +32,15 @@ from schemas.aitrace import AITrace
 from schemas.reliability_event import ReliabilityEvent
 from schemas.tenancy import TenantContext
 from storage.aggregates import CalibrationClassAggregate, CostBucket, EventPage
-from storage.errors import StorageUnavailableError
+from storage.errors import (
+    LogRetirementTargetSetTooLargeError,
+    StorageUnavailableError,
+    TenantOffboardingIdentityMismatchError,
+    TenantOffboardingNotFencedError,
+    TenantOffboardingNotJournaledError,
+    TenantOffboardingPurgeIncompleteError,
+)
+from storage.logs import LogRetirementTarget, LogRetirementTargetSet
 from tests.conformance.conftest import make_event
 
 
@@ -38,6 +52,14 @@ TENANT_ONE_KEY = "tenant-one-key"
 TENANT_ONE_SCOPED_KEY = "tenant-one-scoped-key"
 TENANT_TWO_KEY = "tenant-two-key"
 ADMIN_TOKEN = "test-admin-token"
+# ADR-025 Phase 3 Slice A, independent review (2026-11-24, unresolved
+# design note): the log-retirement routes also require a separately-
+# authenticated, tenant/project/application-scoped operator token --
+# this fake is granted exactly the (tenant-one, p1, a1) scope every
+# existing fixture target already uses.
+LOG_RETIREMENT_OPERATOR_TOKEN = "test-log-retirement-operator-token"
+TENANT_ADMIN_OPERATOR_TOKEN = "test-tenant-admin-operator-token"
+WRONG_PERMISSION_TENANT_ADMIN_POOL_TOKEN = "test-wrong-permission-tenant-admin-pool-token"
 
 
 class FakeTelemetryStore:
@@ -50,6 +72,14 @@ class FakeTelemetryStore:
         self._events: dict[tuple[str, str], ReliabilityEvent] = {}
         self._traces: dict[tuple[str, str], AITrace] = {}
         self.fail_next = False
+        self.expired_digest_count = 0
+        self.resolved_targets = LogRetirementTargetSet(targets=(), root_log_ids=frozenset())
+        self.applied_retirement_commands: set[str] = set()
+        self.offboarding_not_journaled = False
+        self.offboarding_identity_mismatch = False
+        self.offboarding_not_fenced = False
+        self.offboarding_purge_incomplete = False
+        self.offboarded_purge_commands: set[str] = set()
 
     def seed_trace(self, trace: AITrace) -> None:
         self._traces[(trace.tenant_id, trace.trace_id)] = trace
@@ -99,6 +129,105 @@ class FakeTelemetryStore:
         for key in to_delete:
             del self._events[key]
         return len(to_delete)
+
+    async def delete_expired_log_batch_digests(
+        self, *, before: datetime, limit: int = 1_000
+    ) -> int:
+        """Route-level behavior only, mirroring `delete_reliability_events`
+        above -- the real bounded-batch/expiry semantics are proven
+        against real PostgreSQL in `tests/conformance/
+        test_log_ingestion_storage.py`. `self.expired_digest_count`
+        (settable by a test) stands in for however many rows a real
+        store would find expired as of `before`."""
+        if self.fail_next:
+            self.fail_next = False
+            raise StorageUnavailableError("simulated storage outage")
+        return min(self.expired_digest_count, limit)
+
+    async def resolve_log_retirement_targets(
+        self,
+        tenant_id: str,
+        *,
+        log_ids: list[str] | None = None,
+        before: datetime | None = None,
+        limit: int = 1_000,
+        allowed_scopes: frozenset[tuple[str, str]] | None = None,
+    ):
+        """Route-level behavior only -- the real fixed-point alias
+        resolution (including the real `allowed_scopes` filtering) is
+        proven against real PostgreSQL in
+        `tests/conformance/test_log_retirement.py`.
+        `self.resolved_targets` (settable by a test) stands in for
+        whatever a real store would resolve; `allowed_scopes`, when
+        given, filters it down the same way the real implementation
+        restricts root selection -- an out-of-scope target is simply
+        absent from the result, never a separate error."""
+        if self.fail_next:
+            self.fail_next = False
+            raise StorageUnavailableError("simulated storage outage")
+        targets = self.resolved_targets.targets
+        root_log_ids = self.resolved_targets.root_log_ids
+        if allowed_scopes is not None:
+            targets = tuple(
+                t for t in targets if (t.project_id, t.application_id) in allowed_scopes
+            )
+            root_log_ids = frozenset(t.log_id for t in targets)
+        if len(targets) > limit:
+            raise LogRetirementTargetSetTooLargeError("resolved target set exceeds limit")
+        return LogRetirementTargetSet(targets=targets, root_log_ids=root_log_ids)
+
+    async def apply_log_retirements(
+        self,
+        tenant_id: str,
+        command_id: str,
+        *,
+        targets: list,
+        reason: str,
+    ) -> int:
+        if self.fail_next:
+            self.fail_next = False
+            raise StorageUnavailableError("simulated storage outage")
+        if command_id in self.applied_retirement_commands:
+            return 0
+        self.applied_retirement_commands.add(command_id)
+        return len(targets)
+
+    async def offboard_purge_tenant(
+        self, tenant_id: str, command_id: str, *, operator_fingerprint: str
+    ) -> TenantOffboardingReceipt:
+        if self.fail_next:
+            self.fail_next = False
+            raise StorageUnavailableError("simulated storage outage")
+        if self.offboarding_not_journaled:
+            raise TenantOffboardingNotJournaledError(
+                f"command {command_id!r} for tenant {tenant_id!r} was never durably journaled"
+            )
+        if self.offboarding_identity_mismatch:
+            raise TenantOffboardingIdentityMismatchError(
+                f"this database's own incarnation marker does not match the offboarding "
+                f"decision's bound identity for tenant {tenant_id!r}"
+            )
+        if self.offboarding_not_fenced:
+            raise TenantOffboardingNotFencedError(
+                f"deployment is not currently FENCED at the bound generation for tenant "
+                f"{tenant_id!r}"
+            )
+        if self.offboarding_purge_incomplete:
+            raise TenantOffboardingPurgeIncompleteError(
+                f"live footprint for tenant {tenant_id!r} is not empty after purge"
+            )
+        self.offboarded_purge_commands.add(command_id)
+        return TenantOffboardingReceipt(
+            tenant_id=tenant_id,
+            deployment_id="dep-1",
+            command_id=command_id,
+            state="LIVE_PURGED",
+            reported_at=datetime.now(timezone.utc),
+            authority_revision=1,
+            deployment_generation=1,
+            evidence_ids=("ev-1",),
+            database_incarnation_id="incarnation-1",
+        )
 
     async def get_reliability_event(
         self, tenant: TenantContext, evaluation_id: str
@@ -231,6 +360,36 @@ def _test_settings() -> Settings:
     settings.database_url = None
     settings.query_cursor_secret = "test-cursor-secret"
     settings.admin_token = ADMIN_TOKEN
+    settings.log_retirement_operator_store = OperatorCredentialStore(
+        {
+            LOG_RETIREMENT_OPERATOR_TOKEN: OperatorContext(
+                operator_id="test-log-retirement-operator",
+                permissions=frozenset({OperatorPermission.LOG_RETIREMENT}),
+                allowed_deployment_ids=None,
+                allowed_tenant_ids=None,
+                log_retirement_scopes=frozenset({("tenant-one", "p1", "a1")}),
+            )
+        }
+    )
+    settings.tenant_admin_operator_store = OperatorCredentialStore(
+        {
+            TENANT_ADMIN_OPERATOR_TOKEN: OperatorContext(
+                operator_id="test-tenant-admin-operator",
+                permissions=frozenset({OperatorPermission.TENANT_ADMIN}),
+                allowed_deployment_ids=None,
+                allowed_tenant_ids=None,
+            ),
+            # A token recognized by this SAME pool but lacking the
+            # TENANT_ADMIN permission -- distinct from an unrecognized
+            # token (401); this one authenticates but is forbidden (403).
+            WRONG_PERMISSION_TENANT_ADMIN_POOL_TOKEN: OperatorContext(
+                operator_id="test-wrong-permission-operator",
+                permissions=frozenset({OperatorPermission.DEPLOYMENT_LIFECYCLE}),
+                allowed_deployment_ids=None,
+                allowed_tenant_ids=None,
+            ),
+        }
+    )
     return settings
 
 
@@ -713,6 +872,401 @@ class TestRetentionDelete:
     ) -> None:
         store.fail_next = True
         response = _delete_retention(client, token=ADMIN_TOKEN)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def _cleanup_digests(
+    client: TestClient,
+    *,
+    token: str | None,
+    before: str | None = None,
+    limit: int | None = None,
+) -> httpx.Response:
+    body: dict[str, str | int] = {}
+    if before is not None:
+        body["before"] = before
+    if limit is not None:
+        body["limit"] = limit
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return client.post("/v0.1/admin/log-ingestion/cleanup-digests", json=body, headers=headers)
+
+
+class TestLogBatchDigestCleanup:
+    """ADR-025 Phase 2 independent review follow-up (2026-11-23):
+    `delete_expired_log_batch_digests` had no caller at all -- an
+    admin-authenticated HTTP endpoint, mirroring `TestRetentionDelete`
+    above exactly."""
+
+    def test_missing_admin_token_is_rejected(self, client: TestClient) -> None:
+        response = _cleanup_digests(client, token=None)
+        assert response.status_code == 401
+
+    def test_a_tenant_api_key_does_not_authenticate_as_admin(self, client: TestClient) -> None:
+        response = _cleanup_digests(client, token=TENANT_ONE_KEY)
+        assert response.status_code == 401
+
+    def test_returns_the_deleted_count(self, client: TestClient, store: FakeTelemetryStore) -> None:
+        store.expired_digest_count = 3
+        response = _cleanup_digests(client, token=ADMIN_TOKEN)
+        assert response.status_code == 200
+        assert response.json() == {"schema_version": "0.1", "deleted_count": 3}
+
+    def test_respects_a_caller_supplied_limit(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        store.expired_digest_count = 10
+        response = _cleanup_digests(client, token=ADMIN_TOKEN, limit=2)
+        assert response.status_code == 200
+        assert response.json()["deleted_count"] == 2
+
+    def test_a_malformed_before_timestamp_is_rejected(self, client: TestClient) -> None:
+        response = _cleanup_digests(client, token=ADMIN_TOKEN, before="not-a-timestamp")
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
+    @pytest.mark.parametrize("bad_limit", [-1, 0, 1_000_000_000])
+    def test_rejects_a_limit_outside_the_allowed_range(
+        self, client: TestClient, bad_limit: int
+    ) -> None:
+        """Independent review follow-up #2 (2026-11-23): `limit=-1`/`0`/
+        an unbounded value must be rejected by pydantic's own `Field`
+        constraints before this request body is even accepted -- never
+        passed through to the store unvalidated."""
+        response = _cleanup_digests(client, token=ADMIN_TOKEN, limit=bad_limit)
+        assert response.status_code == 422
+
+    def test_storage_outage_is_reported_as_dependency_unavailable(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        store.fail_next = True
+        response = _cleanup_digests(client, token=ADMIN_TOKEN)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def _resolve_targets(
+    client: TestClient,
+    *,
+    token: str | None,
+    tenant_id: str = "tenant-one",
+    log_ids: list[str] | None = None,
+    before: str | None = None,
+    operator_token: str | None = LOG_RETIREMENT_OPERATOR_TOKEN,
+) -> httpx.Response:
+    body: dict[str, object] = {"tenant_id": tenant_id}
+    if log_ids is not None:
+        body["log_ids"] = log_ids
+    if before is not None:
+        body["before"] = before
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if operator_token:
+        headers["X-Operator-Authorization"] = f"Bearer {operator_token}"
+    return client.post(
+        "/v0.1/admin/log-lifecycle/resolve-retirement-targets", json=body, headers=headers
+    )
+
+
+class TestResolveRetirementTargets:
+    """ADR-025 Phase 3 Slice A."""
+
+    def test_missing_admin_token_is_rejected(self, client: TestClient) -> None:
+        response = _resolve_targets(client, token=None, log_ids=["log-1"])
+        assert response.status_code == 401
+
+    def test_missing_operator_token_is_rejected(self, client: TestClient) -> None:
+        response = _resolve_targets(
+            client, token=ADMIN_TOKEN, log_ids=["log-1"], operator_token=None
+        )
+        assert response.status_code == 401
+
+    def test_resolved_target_outside_operator_scope_is_omitted_not_disclosed(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        """Independent review follow-up (2026-11-24): resolution must
+        not expose an identity outside the operator's granted
+        `(tenant, project, application)` scope -- and an out-of-scope
+        but EXISTING target must behave exactly like a nonexistent one
+        (plain 200, empty results), never a 403 that discloses its real
+        stored `project_id`/`application_id`."""
+        store.resolved_targets = LogRetirementTargetSet(
+            targets=(
+                LogRetirementTarget(
+                    project_id="other-project",
+                    application_id="other-app",
+                    log_id="log-1",
+                    retirement_key_id="k1",
+                    retirement_hmac="a" * 64,
+                ),
+            ),
+            root_log_ids=frozenset({"log-1"}),
+        )
+        response = _resolve_targets(client, token=ADMIN_TOKEN, log_ids=["log-1"])
+        assert response.status_code == 200
+        body = response.json()
+        assert body["targets"] == []
+        assert body["root_log_ids"] == []
+
+    def test_neither_log_ids_nor_before_is_rejected(self, client: TestClient) -> None:
+        response = _resolve_targets(client, token=ADMIN_TOKEN)
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
+    def test_both_log_ids_and_before_is_rejected(self, client: TestClient) -> None:
+        response = _resolve_targets(
+            client, token=ADMIN_TOKEN, log_ids=["log-1"], before="2026-01-01T00:00:00Z"
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
+    def test_returns_the_resolved_targets(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        store.resolved_targets = LogRetirementTargetSet(
+            targets=(
+                LogRetirementTarget(
+                    project_id="p1",
+                    application_id="a1",
+                    log_id="log-1",
+                    retirement_key_id="k1",
+                    retirement_hmac="a" * 64,
+                ),
+            ),
+            root_log_ids=frozenset({"log-1"}),
+        )
+        response = _resolve_targets(client, token=ADMIN_TOKEN, log_ids=["log-1"])
+        assert response.status_code == 200
+        body = response.json()
+        assert body["root_log_ids"] == ["log-1"]
+        assert body["targets"] == [
+            {
+                "project_id": "p1",
+                "application_id": "a1",
+                "log_id": "log-1",
+                "retirement_key_id": "k1",
+                "retirement_hmac": "a" * 64,
+                # Round 7, finding 3: trusted resolution reports the rule
+                # it derived; without it the operator workflow cannot
+                # carry it to the authority.
+                "match_rule": "EXACT",
+            }
+        ]
+
+    def test_a_malformed_before_timestamp_is_rejected(self, client: TestClient) -> None:
+        response = _resolve_targets(client, token=ADMIN_TOKEN, before="not-a-timestamp")
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+
+    def test_storage_outage_is_reported_as_dependency_unavailable(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        store.fail_next = True
+        response = _resolve_targets(client, token=ADMIN_TOKEN, log_ids=["log-1"])
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def _apply_retirements(
+    client: TestClient,
+    *,
+    token: str | None,
+    tenant_id: str = "tenant-one",
+    command_id: str = "cmd-apply-1",
+    reason: str = "DELETE",
+    targets: list[dict[str, str]] | None = None,
+    operator_token: str | None = LOG_RETIREMENT_OPERATOR_TOKEN,
+) -> httpx.Response:
+    body = {
+        "tenant_id": tenant_id,
+        "command_id": command_id,
+        "reason": reason,
+        "targets": targets
+        if targets is not None
+        else [
+            {
+                "project_id": "p1",
+                "application_id": "a1",
+                "log_id": "log-1",
+                "retirement_key_id": "k1",
+                "retirement_hmac": "a" * 64,
+            }
+        ],
+    }
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if operator_token:
+        headers["X-Operator-Authorization"] = f"Bearer {operator_token}"
+    return client.post("/v0.1/admin/log-lifecycle/apply-retirements", json=body, headers=headers)
+
+
+class TestApplyRetirements:
+    """ADR-025 Phase 3 Slice A."""
+
+    def test_missing_admin_token_is_rejected(self, client: TestClient) -> None:
+        response = _apply_retirements(client, token=None)
+        assert response.status_code == 401
+
+    def test_missing_operator_token_is_rejected(self, client: TestClient) -> None:
+        response = _apply_retirements(client, token=ADMIN_TOKEN, operator_token=None)
+        assert response.status_code == 401
+
+    def test_target_outside_operator_scope_is_forbidden(self, client: TestClient) -> None:
+        response = _apply_retirements(
+            client,
+            token=ADMIN_TOKEN,
+            targets=[
+                {
+                    "project_id": "other-project",
+                    "application_id": "other-app",
+                    "log_id": "log-1",
+                    "retirement_key_id": "k1",
+                    "retirement_hmac": "a" * 64,
+                }
+            ],
+        )
+        assert response.status_code == 403
+
+    def test_applies_and_returns_the_tombstoned_count(self, client: TestClient) -> None:
+        response = _apply_retirements(client, token=ADMIN_TOKEN)
+        assert response.status_code == 200
+        assert response.json()["tombstoned_count"] == 1
+
+    def test_replaying_the_same_command_id_is_a_no_op(self, client: TestClient) -> None:
+        first = _apply_retirements(client, token=ADMIN_TOKEN, command_id="cmd-apply-replay")
+        second = _apply_retirements(client, token=ADMIN_TOKEN, command_id="cmd-apply-replay")
+        assert first.json()["tombstoned_count"] == 1
+        assert second.json()["tombstoned_count"] == 0
+
+    def test_storage_outage_is_reported_as_dependency_unavailable(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        store.fail_next = True
+        response = _apply_retirements(client, token=ADMIN_TOKEN)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+
+def _offboard_purge(
+    client: TestClient,
+    *,
+    token: str | None,
+    tenant_id: str = "tenant-one",
+    command_id: str = "cmd-offboard-1",
+    operator_token: str | None = TENANT_ADMIN_OPERATOR_TOKEN,
+) -> httpx.Response:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if operator_token:
+        headers["X-Operator-Authorization"] = f"Bearer {operator_token}"
+    return client.post(
+        "/v0.1/admin/log-lifecycle/offboard-purge",
+        json={"tenant_id": tenant_id, "command_id": command_id},
+        headers=headers,
+    )
+
+
+class TestOffboardPurgeTenantRoute:
+    """ADR-025 Phase 3 Slice C."""
+
+    def test_missing_admin_token_is_rejected(self, client: TestClient) -> None:
+        response = _offboard_purge(client, token=None)
+        assert response.status_code == 401
+
+    def test_missing_operator_token_is_rejected(self, client: TestClient) -> None:
+        response = _offboard_purge(client, token=ADMIN_TOKEN, operator_token=None)
+        assert response.status_code == 401
+
+    def test_log_retirement_operator_token_is_not_accepted_here(self, client: TestClient) -> None:
+        """A `LOG_RETIREMENT`-scoped token is a credential issued into a
+        SEPARATE operator pool (`log_retirement_operator_store`) from
+        the one this route checks (`tenant_admin_operator_store`) --
+        "an operator trusted to delete specific log records is not
+        automatically trusted to offboard a whole tenant." It is
+        simply unrecognized here, the same as any other invalid token."""
+        response = _offboard_purge(
+            client, token=ADMIN_TOKEN, operator_token=LOG_RETIREMENT_OPERATOR_TOKEN
+        )
+        assert response.status_code == 401
+
+    def test_an_operator_recognized_but_lacking_tenant_admin_is_forbidden(
+        self, client: TestClient
+    ) -> None:
+        response = _offboard_purge(
+            client,
+            token=ADMIN_TOKEN,
+            operator_token=WRONG_PERMISSION_TENANT_ADMIN_POOL_TOKEN,
+        )
+        assert response.status_code == 403
+
+    def test_purges_and_returns_live_purged(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
+        assert response.status_code == 200
+        assert response.json()["state"] == "LIVE_PURGED"
+        assert "cmd-offboard-1" in store.offboarded_purge_commands
+
+    def test_response_conforms_to_the_published_receipt_schema(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        """Independent review (2026-11-26, finding 4): "validate the
+        wire responses for both durable decision and live purge" --
+        this is the OTHER response the review named (the authority's
+        own `begin_tenant_offboarding_route` being the first, covered
+        in `tests/test_lifecycle_authority_app.py`). This route
+        previously returned a non-conformant stub."""
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
+        body = response.json()
+        for field in (
+            "schema_version",
+            "tenant_id",
+            "command_id",
+            "deployment_id",
+            "operation",
+            "state",
+            "reported_at",
+            "authority_revision",
+            "deployment_generation",
+            "backup_cleanup_pending",
+            "evidence_ids",
+        ):
+            assert field in body, f"missing required field {field!r}"
+        assert body["operation"] == "OFFBOARD"
+        assert body["state"] == "LIVE_PURGED"
+        assert body["backup_cleanup_pending"] is True
+        assert "error_code" not in body
+        # Independent review (2026-11-26, Slice C follow-up finding 3):
+        # `reported_at` must use the `Z` suffix the published
+        # `Timestamp` pattern requires, not bare `.isoformat()`'s
+        # `+00:00`.
+        assert body["reported_at"].endswith("Z")
+        assert "+00:00" not in body["reported_at"]
+
+    def test_not_journaled_is_404(self, client: TestClient, store: FakeTelemetryStore) -> None:
+        store.offboarding_not_journaled = True
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
+        assert response.status_code == 404
+
+    def test_identity_mismatch_is_409(self, client: TestClient, store: FakeTelemetryStore) -> None:
+        """Independent review (2026-11-26, finding 1)."""
+        store.offboarding_identity_mismatch = True
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
+        assert response.status_code == 409
+
+    def test_not_fenced_is_409(self, client: TestClient, store: FakeTelemetryStore) -> None:
+        """Independent review (2026-11-26, finding 2)."""
+        store.offboarding_not_fenced = True
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
+        assert response.status_code == 409
+
+    def test_purge_incomplete_is_409(self, client: TestClient, store: FakeTelemetryStore) -> None:
+        store.offboarding_purge_incomplete = True
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
+        assert response.status_code == 409
+
+    def test_storage_outage_is_reported_as_dependency_unavailable(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        store.fail_next = True
+        response = _offboard_purge(client, token=ADMIN_TOKEN)
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
 

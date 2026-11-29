@@ -19,13 +19,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from operations.tenant_credentials import TenantCredentialStore
-from query.api.app import app, get_storage_readiness, get_telemetry_store
+from query.api.app import (
+    app,
+    enforce_log_lifecycle_admission,
+    get_storage_readiness,
+    get_telemetry_store,
+)
 from query.api.settings import Settings, get_settings
 from schemas.normalized_span import NormalizedSpan, OperationType, SpanStatus
 from schemas.reliability_event import Usage
 from schemas.tenancy import TenantContext
 from storage.aggregates import (
     ModelAggregate,
+    ObservedServiceRecord,
+    ObservedServicesPage,
     SpanOverviewAggregate,
     SpanPage,
     TokenAggregate,
@@ -35,6 +42,7 @@ from storage.errors import StorageUnavailableError
 
 TENANT_KEY = "tenant-span-aggregates-key"
 TENANT_KEY_SCOPED_TO_PROJECT_A = "tenant-span-aggregates-key-scoped-to-proj-a"
+NOW = datetime.now(timezone.utc)
 
 
 def _fake_span(span_id: str, started_at: datetime | None = None) -> NormalizedSpan:
@@ -123,6 +131,27 @@ class _FakeAggregateStore:
             ),
         ]
         self.span_page = SpanPage(items=[_fake_span("a" * 16)], next_position=None)
+        self.observed_services_page = ObservedServicesPage(
+            records=(
+                ObservedServiceRecord(
+                    project_id="proj-a",
+                    application_id="app-a",
+                    service_namespace=None,
+                    service_name="checkout-api",
+                    environment="production",
+                    last_observed_at=NOW,
+                ),
+                ObservedServiceRecord(
+                    project_id="proj-a",
+                    application_id="app-a",
+                    service_namespace=None,
+                    service_name="checkout-api",
+                    environment="staging",
+                    last_observed_at=NOW,
+                ),
+            ),
+            next_position=None,
+        )
 
     async def aggregate_spans(
         self, tenant: TenantContext, *, since: datetime, until: datetime
@@ -162,6 +191,20 @@ class _FakeAggregateStore:
             raise StorageUnavailableError("simulated storage outage")
         return self.span_page
 
+    async def list_observed_services(
+        self,
+        tenant: TenantContext,
+        *,
+        since: datetime,
+        until: datetime,
+        limit: int,
+        after: tuple[str, str, str | None, str | None, str | None] | None = None,
+    ) -> ObservedServicesPage:
+        if self.fail_next:
+            self.fail_next = False
+            raise StorageUnavailableError("simulated storage outage")
+        return self.observed_services_page
+
 
 def _test_settings() -> Settings:
     settings = Settings.__new__(Settings)
@@ -189,6 +232,14 @@ def client(store: _FakeAggregateStore) -> Iterator[TestClient]:
     app.dependency_overrides[get_telemetry_store] = lambda: store
     app.dependency_overrides[get_storage_readiness] = lambda: True
     app.dependency_overrides[get_settings] = lambda: _test_settings()
+    # This file's discovery-route tests exercise pagination/scope/cursor
+    # behavior, not the ADR-025 Phase 4 lifecycle admission gate itself
+    # (that gate is covered directly by
+    # `tests/test_query_api_log_lifecycle_admission.py`) -- the other
+    # routes this fixture also serves (`/v0.1/ai/overview`,
+    # `/v0.1/ai/models`) never carry this dependency at all, proving it
+    # stays scoped to the discovery route alone.
+    app.dependency_overrides[enforce_log_lifecycle_admission] = lambda: None
     try:
         yield TestClient(app)
     finally:
@@ -326,6 +377,113 @@ class TestRequests:
         )
         assert second.status_code == 200, second.text
         assert [item["span_id"] for item in second.json()["items"]] == ["c" * 16]
+
+
+class TestDiscoveryServices:
+    """`GET /v0.1/ai/logs/services` -- `list_observed_services`'s HTTP
+    layer (ADR-025 Phase 4), against the accepted
+    `log_service_discovery.schema.json` contract. Real scope-
+    intersection/cross-table-grouping/null-preservation correctness is
+    proven against a live PostgreSQL by
+    `tests/conformance/test_discovery_services.py`; this file only
+    proves auth, envelope shape, and storage-outage passthrough."""
+
+    def test_requires_authentication(self, client: TestClient) -> None:
+        assert client.get("/v0.1/ai/logs/services").status_code == 401
+
+    def test_returns_the_documented_envelope_shape(self, client: TestClient) -> None:
+        response = client.get("/v0.1/ai/logs/services", headers=_auth(TENANT_KEY))
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["schema_version"] == "0.1"
+        assert {"since", "until"} <= body["window"].keys()
+        assert "generated_at" in body
+        assert "truncated" in body
+        assert "next_cursor" in body
+        assert body["entries"] == [
+            {
+                "project_id": "proj-a",
+                "application_id": "app-a",
+                "service_namespace": None,
+                "service_name": "checkout-api",
+                "environment": "production",
+                "last_observed_at": body["entries"][0]["last_observed_at"],
+            },
+            {
+                "project_id": "proj-a",
+                "application_id": "app-a",
+                "service_namespace": None,
+                "service_name": "checkout-api",
+                "environment": "staging",
+                "last_observed_at": body["entries"][1]["last_observed_at"],
+            },
+        ]
+
+    def test_missing_service_or_environment_preserves_null_not_a_sentinel_string(
+        self, client: TestClient, store: _FakeAggregateStore
+    ) -> None:
+        store.observed_services_page = ObservedServicesPage(
+            records=(
+                ObservedServiceRecord(
+                    project_id="proj-a",
+                    application_id="app-a",
+                    service_namespace=None,
+                    service_name=None,
+                    environment="production",
+                    last_observed_at=NOW,
+                ),
+            ),
+            next_position=None,
+        )
+        response = client.get("/v0.1/ai/logs/services", headers=_auth(TENANT_KEY))
+        entry = response.json()["entries"][0]
+        assert entry["service_name"] is None
+        assert entry["environment"] == "production"
+
+    def test_truncated_result_carries_a_real_continuation_cursor(
+        self, client: TestClient, store: _FakeAggregateStore
+    ) -> None:
+        store.observed_services_page = ObservedServicesPage(
+            records=(
+                ObservedServiceRecord(
+                    project_id="proj-a",
+                    application_id="app-a",
+                    service_namespace=None,
+                    service_name="svc",
+                    environment="prod",
+                    last_observed_at=NOW,
+                ),
+            ),
+            next_position=("proj-a", "app-a", None, "svc", "prod"),
+        )
+        response = client.get("/v0.1/ai/logs/services", headers=_auth(TENANT_KEY))
+        body = response.json()
+        assert body["truncated"] is True
+        assert isinstance(body["next_cursor"], str) and body["next_cursor"]
+
+    def test_not_truncated_has_a_null_cursor(
+        self, client: TestClient, store: _FakeAggregateStore
+    ) -> None:
+        response = client.get("/v0.1/ai/logs/services", headers=_auth(TENANT_KEY))
+        body = response.json()
+        assert body["truncated"] is False
+        assert body["next_cursor"] is None
+
+    def test_storage_outage_returns_retryable_503(
+        self, client: TestClient, store: _FakeAggregateStore
+    ) -> None:
+        store.fail_next = True
+        response = client.get("/v0.1/ai/logs/services", headers=_auth(TENANT_KEY))
+        assert response.status_code == 503
+        assert response.json()["error"]["retryable"] is True
+
+    def test_project_scoped_key_cannot_widen_via_query_params(self, client: TestClient) -> None:
+        response = client.get(
+            "/v0.1/ai/logs/services",
+            params={"project_id": "proj-b"},
+            headers=_auth(TENANT_KEY_SCOPED_TO_PROJECT_A),
+        )
+        assert response.status_code == 403
 
     def test_rejects_limit_above_max(self, client: TestClient) -> None:
         response = client.get(

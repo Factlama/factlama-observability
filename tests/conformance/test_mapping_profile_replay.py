@@ -42,7 +42,14 @@ def _install_v2_mapper(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed `provider_id`, regardless of the wire attribute -- not just a
     different version label on the same output. Shared with
     `tests/test_collector_otlp.py::TestMappingProfileReplay`, which
-    proves this same scenario through the real HTTP route."""
+    proves this same scenario through the real HTTP route.
+
+    Independent review (2026-11-25, finding 6): `MAPPING_VERSION` is now
+    "factlama-genai-2" (bumped for Phase 4's own, unrelated reason --
+    see `otlp_attribute_mapping`'s own comment) -- this test's own
+    hypothetical "next" version must be beyond it ("factlama-genai-3"),
+    never a value that collides with and overwrites the real, already-
+    active profile's own registry entry."""
     v1_mapper = otlp_attribute_mapping.map_span_attributes
 
     def v2_mapper(attrs: object) -> otlp_attribute_mapping.MappedSpanAttributes:
@@ -51,14 +58,14 @@ def _install_v2_mapper(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         otlp_attribute_mapping,
         "_MAPPING_PROFILES",
-        {**otlp_attribute_mapping._MAPPING_PROFILES, "factlama-genai-2": v2_mapper},
+        {**otlp_attribute_mapping._MAPPING_PROFILES, "factlama-genai-3": v2_mapper},
     )
-    monkeypatch.setattr(otlp_attribute_mapping, "MAPPING_VERSION", "factlama-genai-2")
+    monkeypatch.setattr(otlp_attribute_mapping, "MAPPING_VERSION", "factlama-genai-3")
     # A real deploy swapping the active mapper swaps both: the version
     # tag `parse_span` stamps on fresh ingestion, and the function object
     # `parse_span` actually calls for it (otlp.py's own imported binding,
     # not a live attribute lookup on otlp_attribute_mapping).
-    monkeypatch.setattr(otlp, "MAPPING_VERSION", "factlama-genai-2")
+    monkeypatch.setattr(otlp, "MAPPING_VERSION", "factlama-genai-3")
     monkeypatch.setattr(otlp, "map_span_attributes", v2_mapper)
 
 
@@ -90,7 +97,7 @@ async def test_replay_under_an_explicit_stored_profile_reruns_the_old_transforma
         wire,
         resource_attributes={},
         tenant=TENANT_A,
-        mapping_profile_override=("factlama-genai-1", "1.37.0"),
+        mapping_profile_override=("factlama-genai-2", "1.37.0"),
     )
     assert replay.provider_id == "provider-a"
     assert await store.record_normalized_span(replay) == SpanRecordOutcome.DUPLICATE
