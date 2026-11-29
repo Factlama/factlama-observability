@@ -25,6 +25,7 @@ import { FilterBar } from "../components/FilterBar";
 import { WindowMeta } from "../components/WindowMeta";
 import { useApiConfig } from "../lib/apiConfig";
 import { useDashboardFilters } from "../lib/dashboardFilters";
+import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
 const EVALUATIONS_SAMPLE_LIMIT = 200;
@@ -95,7 +96,7 @@ function RequestMetrics({ data }: { data: OverviewResponse }) {
         Every distinct trace with at least one span in this window, by evaluation state -- unlike the
         "Evaluation outcomes" section below, this includes traces that were never evaluated at all.
       </p>
-      <ul>
+      <ul className="coverage-list">
         <li>Total traces: {metrics.reliability_coverage.total_traces}</li>
         <li>Not evaluated: {metrics.reliability_coverage.not_evaluated_count}</li>
         <li>Pending: {metrics.reliability_coverage.pending_count}</li>
@@ -185,7 +186,7 @@ function EvaluationOutcomes({ data }: { data: EvaluationsListResponse }) {
           <h4>By status</h4>
           <ul>
             {Array.from(byStatus.entries()).map(([status, count]) => (
-              <li key={status}>
+              <li key={status} data-tone={statusTone(status)}>
                 {status}: {count}
               </li>
             ))}
@@ -195,7 +196,7 @@ function EvaluationOutcomes({ data }: { data: EvaluationsListResponse }) {
           <h4>By verdict</h4>
           <ul>
             {Array.from(byVerdict.entries()).map(([verdict, count]) => (
-              <li key={verdict}>
+              <li key={verdict} data-tone={statusTone(verdict)}>
                 {verdict}: {count}
               </li>
             ))}

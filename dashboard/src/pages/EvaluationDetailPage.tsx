@@ -14,16 +14,32 @@
  * rather than failing the whole page or implying zero findings.
  */
 
+import { Fragment, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { getEvaluation, getEvaluationClaims } from "../api/client";
 import type { EvaluationClaimsResponse } from "../api/types";
 import { AsyncSection } from "../components/AsyncSection";
 import { ClaimCounts } from "../components/ClaimCounts";
+import { ClaimInteractionPanel } from "../components/ClaimInteractionPanel";
 import { useApiConfig } from "../lib/apiConfig";
+import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
-function ClaimFindings({ data }: { data: EvaluationClaimsResponse }) {
+function ClaimFindings({
+  data,
+  evaluationId,
+}: {
+  data: EvaluationClaimsResponse;
+  evaluationId: string;
+}) {
+  // ADR-024 Phase 5: which claim's investigation panel is expanded, if
+  // any -- `ClaimInteractionPanel` is only ever mounted for this one
+  // claim, so nothing fetches investigation content until a user
+  // explicitly clicks "Investigate" (acceptance evidence #6: "not fetched
+  // automatically").
+  const [expandedClaimId, setExpandedClaimId] = useState<string | null>(null);
+
   return (
     <section aria-labelledby="claim-findings-heading">
       <h3 id="claim-findings-heading">Claim findings</h3>
@@ -45,23 +61,48 @@ function ClaimFindings({ data }: { data: EvaluationClaimsResponse }) {
                 <th scope="col">Claim ID</th>
                 <th scope="col">Finding</th>
                 <th scope="col">Rationale code</th>
+                <th scope="col">Investigation</th>
               </tr>
             </thead>
             <tbody>
-              {data.claims.map((claim) => (
-                <tr key={claim.claim_id}>
-                  <td>{claim.claim_id}</td>
-                  <td>{claim.status}</td>
-                  {/* ADR-022: rationale codes render as inert text. This is
-                      a bounded enum tag, never markup, and is interpolated
-                      as a text child -- React escapes it, and no page in
-                      this dashboard uses `dangerouslySetInnerHTML` for any
-                      event-supplied value. Claim text, prompts, responses,
-                      evidence and free-form judge rationale are not in this
-                      projection at all, so there is nothing else to render. */}
-                  <td>{claim.rationale_code ?? "none"}</td>
-                </tr>
-              ))}
+              {data.claims.map((claim) => {
+                const isExpanded = expandedClaimId === claim.claim_id;
+                return (
+                  <Fragment key={claim.claim_id}>
+                    <tr>
+                      <td>{claim.claim_id}</td>
+                      <td data-tone={statusTone(claim.status)}>{claim.status}</td>
+                      {/* ADR-022: rationale codes render as inert text. This is
+                          a bounded enum tag, never markup, and is interpolated
+                          as a text child -- React escapes it, and no page in
+                          this dashboard uses `dangerouslySetInnerHTML` for any
+                          event-supplied value. Claim text, prompts, responses,
+                          evidence and free-form judge rationale are not in this
+                          projection at all, so there is nothing else to render. */}
+                      <td>{claim.rationale_code ?? "none"}</td>
+                      <td>
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() => setExpandedClaimId(isExpanded ? null : claim.claim_id)}
+                        >
+                          {isExpanded ? "Hide investigation" : "Investigate"}
+                        </button>
+                      </td>
+                    </tr>
+                    {isExpanded && (
+                      <tr>
+                        <td colSpan={4}>
+                          <ClaimInteractionPanel
+                            evaluationId={evaluationId}
+                            claimId={claim.claim_id}
+                          />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         ))}
@@ -95,11 +136,11 @@ export function EvaluationDetailPage() {
             </div>
             <div>
               <dt>Status</dt>
-              <dd>{event.status}</dd>
+              <dd data-tone={statusTone(event.status)}>{event.status}</dd>
             </div>
             <div>
               <dt>Verdict</dt>
-              <dd>{event.verdict}</dd>
+              <dd data-tone={statusTone(event.verdict)}>{event.verdict}</dd>
             </div>
             <div>
               <dt>Calibration class</dt>
@@ -112,7 +153,7 @@ export function EvaluationDetailPage() {
             </div>
             <div>
               <dt>Qualification status</dt>
-              <dd>{event.qualification_status}</dd>
+              <dd data-tone={statusTone(event.qualification_status)}>{event.qualification_status}</dd>
             </div>
             <div>
               <dt>Evaluator version</dt>
@@ -166,7 +207,10 @@ export function EvaluationDetailPage() {
           </dl>
         )}
       />
-      <AsyncSection state={claimsState} render={(data) => <ClaimFindings data={data} />} />
+      <AsyncSection
+        state={claimsState}
+        render={(data) => <ClaimFindings data={data} evaluationId={evaluationId} />}
+      />
     </section>
   );
 }

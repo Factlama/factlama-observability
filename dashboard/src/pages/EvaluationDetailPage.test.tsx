@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -215,5 +216,43 @@ describe("EvaluationDetailPage", () => {
     expect(
       screen.queryByText(/Claim data is unavailable for this evaluation/),
     ).not.toBeInTheDocument();
+  });
+
+  it("does not fetch investigation content until Investigate is clicked (ADR-024)", async () => {
+    vi.mocked(fetch).mockImplementation(routeFetch());
+
+    renderAt("/evaluations/eval-1");
+
+    await waitFor(() => expect(screen.getByText("c1")).toBeInTheDocument());
+    const callsBeforeExpand = vi.mocked(fetch).mock.calls.length;
+    expect(
+      vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("interaction-snapshot")),
+    ).toBe(false);
+
+    vi.mocked(fetch).mockResolvedValueOnce(
+      jsonResponse({
+        snapshot_id: "snap-1",
+        capture_version: "1",
+        capture_mode: "FULL",
+        captured_at: "2026-11-22T00:00:00Z",
+        claim_text_status: "PRESENT",
+        claim_text: "Investigated claim text.",
+        attempts: [],
+        final_verdict: "SUPPORTED",
+        final_evidence_ids_status: "PRESENT",
+        final_evidence_ids: ["doc-1"],
+        caller_citations_status: "PRESENT",
+        caller_citations: [],
+      }),
+    );
+    await userEvent.click(screen.getAllByRole("button", { name: "Investigate" })[0]);
+
+    await waitFor(() =>
+      expect(screen.getByText("Investigated claim text.")).toBeInTheDocument(),
+    );
+    expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThan(callsBeforeExpand);
+    expect(
+      vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("interaction-snapshot")),
+    ).toBe(true);
   });
 });

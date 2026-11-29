@@ -17,6 +17,7 @@ export function WindowMeta({
 }) {
   return (
     <p className="window-meta">
+      <span className="meta-pulse" aria-hidden="true" />
       Window: {since} &ndash; {until} &middot; as of {asOf} &middot; sample size: {sampleCount}
     </p>
   );

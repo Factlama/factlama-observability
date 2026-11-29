@@ -11,6 +11,7 @@ import { AppShell } from "./components/AppShell.tsx";
 import { ApiConfigProvider } from "./lib/apiConfig.tsx";
 import { EvaluationDetailPage } from "./pages/EvaluationDetailPage.tsx";
 import { EvaluationsListPage } from "./pages/EvaluationsListPage.tsx";
+import { LogsPage } from "./pages/LogsPage.tsx";
 import { ModelsPage } from "./pages/ModelsPage.tsx";
 import { OverviewPage } from "./pages/OverviewPage.tsx";
 import { ReliabilityPage } from "./pages/ReliabilityPage.tsx";
@@ -27,6 +28,7 @@ export function App() {
             <Route index element={<Navigate to="/overview" replace />} />
             <Route path="overview" element={<OverviewPage />} />
             <Route path="requests" element={<RequestsPage />} />
+            <Route path="logs" element={<LogsPage />} />
             <Route path="evaluations" element={<EvaluationsListPage />} />
             <Route path="evaluations/:evaluationId" element={<EvaluationDetailPage />} />
             <Route path="trace" element={<TraceExplorerPage />} />
