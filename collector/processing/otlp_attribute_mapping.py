@@ -21,7 +21,18 @@ from dataclasses import dataclass, field
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
 SEMCONV_VERSION = "1.37.0"
-MAPPING_VERSION = "factlama-genai-1"
+# Independent review (2026-11-25, finding 6): bumped from
+# "factlama-genai-1" to "factlama-genai-2" when Phase 4 added
+# service_namespace/service_name/environment to NormalizedSpan's own
+# content-hash projection (schemas.normalized_span.
+# _MAPPING_VERSIONS_WITH_SERVICE_FIELDS_IN_HASH) -- the actual
+# attribute-mapping LOGIC below is unchanged; the version string alone
+# is what `canonical_content_hash()` branches on, so a fresh span
+# normalizes under the version whose hash shape includes those fields,
+# while a REPLAY of an already-stored "factlama-genai-1" identity still
+# selects that version's own profile below (never promoted) and keeps
+# computing the pre-Phase-4 hash shape its stored content_hash expects.
+MAPPING_VERSION = "factlama-genai-2"
 
 _GENAI_OPERATION_TO_TYPE: dict[str, str] = {
     "chat": "GENERATION",
@@ -185,6 +196,7 @@ MappingProfile = Callable[[Iterable[KeyValue]], MappedSpanAttributes]
 # this one's entry -- never replace it, since the whole point is that an
 # old identity can still select it after MAPPING_VERSION moves on.
 _MAPPING_PROFILES: dict[str, MappingProfile] = {
+    "factlama-genai-1": map_span_attributes,
     MAPPING_VERSION: map_span_attributes,
 }
 

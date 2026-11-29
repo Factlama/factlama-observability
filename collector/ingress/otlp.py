@@ -110,6 +110,9 @@ def parse_span(
     resource_attributes: dict[str, str],
     tenant: TenantContext,
     mapping_profile_override: tuple[str, str] | None = None,
+    service_namespace: str | None = None,
+    service_name: str | None = None,
+    environment: str | None = None,
 ) -> tuple[NormalizedSpan, int]:
     """Raises `SpanParseError` for any structural or mapping problem with
     this one span. Returns the normalized span plus how many of its own
@@ -129,7 +132,15 @@ def parse_span(
     active. Raises `SpanParseError` if the stored version is no longer a
     registered profile at all -- never falls back to relabeling the
     active mapper's own output, which cannot reproduce a transformation
-    that has since changed."""
+    that has since changed.
+
+    Phase 4 (ADR-025 discovery): `service_namespace`/`service_name`/
+    `environment` are the caller's own prior extraction (`collector.
+    ingress.app`, via `collector.processing.log_attribute_mapping.
+    map_log_resource_attributes` -- the exact same recognized-attribute
+    extraction logs already use, reused here rather than duplicated)
+    from this span's own resource attributes, one per `ResourceSpans`
+    group, not per span."""
     if mapping_profile_override is not None:
         mapping_version, semconv_version = mapping_profile_override
         mapper = get_mapping_profile(mapping_version)
@@ -199,6 +210,9 @@ def parse_span(
                 output_tokens=mapped.output_tokens,
                 total_tokens=mapped.total_tokens,
             ),
+            service_namespace=service_namespace,
+            service_name=service_name,
+            environment=environment,
             resource_attributes=resource_attributes,
             extension_attributes=mapped.extension_attributes,
         )
