@@ -29,6 +29,17 @@ _ZERO_SPAN_ID = "0" * 16
 MAX_BOUNDED_ATTRIBUTES = 64
 """Matches `contracts/v0.1/schemas/common.schema.json#/$defs/BoundedAttributes`."""
 
+_MAPPING_VERSIONS_WITH_SERVICE_FIELDS_IN_HASH = frozenset({"factlama-genai-2"})
+"""Independent review (2026-11-25, finding 6): `mapping_version` strings
+whose `canonical_content_hash()` includes `service_namespace`/
+`service_name`/`environment`. `"factlama-genai-1"` (the version active
+before Phase 4's span fields existed) is deliberately NOT a member --
+its stored `content_hash` values were computed without these fields, so
+an exact replay under that same version must keep excluding them, same
+as `collector.processing.otlp_attribute_mapping`'s own "never replace a
+registered mapping_version's profile" precedent for the identical
+compatibility reason."""
+
 
 class OperationType(str, Enum):
     GENERATION = "GENERATION"
@@ -82,6 +93,18 @@ class NormalizedSpan(BaseModel):
     model_id: str | None = None
     model_version: str | None = None
     usage: Usage = Field(default_factory=Usage)
+    # Phase 4 (ADR-025 discovery): mirrors `schemas.normalized_log.NormalizedLog`'s
+    # own typed fields exactly -- extracted from `service.namespace`/
+    # `service.name`/`deployment.environment.name` (or the legacy
+    # `deployment.environment`) resource attributes, the same recognized
+    # keys and resolution rule logs already use
+    # (`collector.processing.log_attribute_mapping.map_log_resource_attributes`).
+    # A span missing these (older data, or a batch that never set them)
+    # reads back as the explicit "Unknown" discovery value, never
+    # silently dropped -- see `storage.postgres.backend.list_observed_services`.
+    service_namespace: str | None = Field(None, max_length=256)
+    service_name: str | None = Field(None, max_length=256)
+    environment: str | None = Field(None, max_length=256)
     resource_attributes: dict[str, str] = Field(default_factory=dict)
     extension_attributes: dict[str, str] = Field(default_factory=dict)
 
@@ -143,8 +166,24 @@ class NormalizedSpan(BaseModel):
         `model_dump(mode="json")` on a field-sorted dict of exactly those
         fields, hashed with SHA-256 -- an exact replay (byte-for-byte same
         semantic content) always hashes identically; any semantic
-        difference, however small, does not."""
-        semantic_fields = {
+        difference, however small, does not.
+
+        Independent review (2026-11-25, finding 6): `service_namespace`/
+        `service_name`/`environment` (Phase 4) only participate in this
+        hash for a `mapping_version` in `_MAPPING_VERSIONS_WITH_SERVICE_FIELDS_IN_HASH`
+        -- unconditionally including them broke exact-replay detection
+        for every span normalized under an EARLIER mapping_version
+        (whose stored `content_hash` was computed before these fields
+        existed at all): an identical retry would recompute a DIFFERENT
+        hash purely because the new keys are now present (even as
+        `null`), surfacing as a spurious `CONFLICT` instead of the
+        correct `DUPLICATE`. `collector.processing.otlp_attribute_mapping`
+        mints a NEW `mapping_version` string for spans normalized going
+        forward with these fields in scope -- `schemas` stays a pure
+        data layer with no dependency on that module (`pyproject.toml`'s
+        import-linter contract); this local, string-literal set is this
+        schema's own record of which versions changed the hash shape."""
+        semantic_fields: dict[str, object] = {
             "schema_version": self.schema_version,
             "mapping_version": self.mapping_version,
             "semconv_version": self.semconv_version,
@@ -167,5 +206,9 @@ class NormalizedSpan(BaseModel):
             "resource_attributes": self.resource_attributes,
             "extension_attributes": self.extension_attributes,
         }
+        if self.mapping_version in _MAPPING_VERSIONS_WITH_SERVICE_FIELDS_IN_HASH:
+            semantic_fields["service_namespace"] = self.service_namespace
+            semantic_fields["service_name"] = self.service_name
+            semantic_fields["environment"] = self.environment
         canonical = json.dumps(semantic_fields, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()

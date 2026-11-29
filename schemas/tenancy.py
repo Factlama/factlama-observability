@@ -10,6 +10,8 @@ construct and pass through.
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from schemas.log_enums import CaptureMode
+
 
 class TenantContext(BaseModel):
     """Authenticated tenant identity for one call, optionally narrowed to a
@@ -25,6 +27,23 @@ class TenantContext(BaseModel):
     project_id: str | None = Field(None, description="Authorized project scope, if narrowed")
     application_id: str | None = Field(
         None, description="Authorized application scope, if narrowed"
+    )
+    log_content_capture_grant: CaptureMode = Field(
+        default=CaptureMode.NONE,
+        description="ADR-025 Section 4: this tenant's own operator-configured log-body "
+        "capture authorization -- independent of, and never implied by, any other "
+        "capture grant this platform tracks (e.g. factlama-reliability's "
+        "interaction_store_capture_grant). May be configured as FULL (forward-compatible, "
+        "never rejected as a config value); never resolves above the platform-wide "
+        "REDACTED ceiling until an enforceable secret-exclusion mechanism is built and "
+        "explicitly approved -- see schemas.log_capture_policy.",
+    )
+    log_content_read_grant: bool = Field(
+        default=False,
+        description="ADR-025 Section 4: whether this tenant is authorized to read a "
+        "captured log body at all (distinct from being authorized to have one captured "
+        "in the first place). Not yet consumed -- no log-content read route exists until "
+        "a later phase.",
     )
 
     def authorizes(self, project_id: str | None, application_id: str | None) -> bool:
