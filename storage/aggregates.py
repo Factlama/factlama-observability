@@ -251,6 +251,31 @@ class EvaluationClaims:
 
 
 @dataclass(frozen=True)
+class ClaimFindingListRow:
+    """One claim finding row for `GET /v0.1/ai/claims`'s windowed,
+    cross-evaluation list -- `ClaimFindingRow`'s own equivalent plus the
+    `evaluation_id` each row belongs to, since this view spans every
+    evaluation in a window rather than one. Still no claim text, evidence
+    or free-form rationale (ADR-022)."""
+
+    claim_id: str
+    evaluation_id: str
+    status: str
+    rationale_code: str | None
+    received_at: datetime
+
+
+@dataclass(frozen=True)
+class ClaimFindingPage:
+    """One page of `TelemetryStore.list_claim_findings` -- `SpanPage`'s own
+    keyset-pagination shape: newest `received_at` first, `(received_at,
+    claim_id)` as the tiebreak/keyset marker."""
+
+    items: list[ClaimFindingListRow]
+    next_position: tuple[datetime, str] | None
+
+
+@dataclass(frozen=True)
 class SpanPage:
     """One page of `TelemetryStore.list_spans` (`GET /v0.1/ai/requests`'s
     backing query) -- `EventPage`'s own span-level equivalent, same
@@ -263,4 +288,110 @@ class SpanPage:
     requests in that sense, not one."""
 
     items: list[NormalizedSpan]
+    next_position: tuple[datetime, str] | None
+
+
+@dataclass(frozen=True)
+class ObservedServiceRecord:
+    """One discovered `(project_id, application_id, service_namespace,
+    service_name, environment)` combination -- the accepted
+    `log_service_discovery.schema.json` contract's own entry shape
+    (`factlama-architecture/factlama-observability/contracts/schemas/`).
+    Independent review (2026-11-25, finding 7): `project_id`/
+    `application_id` are the authorization identity and are NEVER
+    `None` -- two entries sharing a `service_namespace`/`service_name`/
+    `environment` but differing in `project_id`/`application_id` are
+    two distinct, independently discovered services, never merged into
+    one. `service_namespace`/`service_name`/`environment` preserve
+    `None` exactly as stored -- never converted to a literal "Unknown"
+    string; that mapping (if a caller wants one) is a presentation
+    concern, not this port's job. `last_observed_at` is the most recent
+    `effective_event_time`/`started_at` observed for this exact
+    combination within the queried window."""
+
+    project_id: str
+    application_id: str
+    service_namespace: str | None
+    service_name: str | None
+    environment: str | None
+    last_observed_at: datetime
+
+
+ObservedServiceKey = tuple[str, str, str | None, str | None, str | None]
+"""The keyset-pagination marker for `TelemetryStore.list_observed_services`
+-- `(project_id, application_id, service_namespace, service_name,
+environment)`, the same tuple `ObservedServiceRecord` is grouped by."""
+
+
+@dataclass(frozen=True)
+class ObservedServicesPage:
+    """`TelemetryStore.list_observed_services`'s own result --
+    `SpanPage`'s own keyset-pagination shape (`next_position` is `None`
+    only when every eligible combination in scope/window was returned;
+    independent review, 2026-11-25, finding 7, rejected a bare
+    `truncated: bool` with no continuation mechanism: "bound/paginate
+    high-cardinality selectors means paginate, not merely truncate-and-
+    report.\""""
+
+    records: tuple[ObservedServiceRecord, ...]
+    next_position: ObservedServiceKey | None
+
+
+class UnsetLogFilterType:
+    """ADR-025 Phase 4 item 1 (metadata log list): sentinel distinguishing
+    a filter dimension not supplied AT ALL ("All", no restriction) from
+    an explicit `None` ("filter to exactly the explicit-unknown rows") --
+    `log_list_request.schema.json`'s own documented discipline: "OMITTING
+    service_namespace/service_name/environment means 'All'... supplying
+    JSON null means 'filter to exactly the explicit-unknown entries'...
+    an implementation MUST use property-presence checks, never a
+    get-with-null-default." A plain `str | None` parameter cannot
+    represent this third state -- `None` is already spoken for."""
+
+    def __repr__(self) -> str:
+        return "UNSET_LOG_FILTER"
+
+
+UNSET_LOG_FILTER = UnsetLogFilterType()
+"""The one instance of `UnsetLogFilterType` -- compared by identity
+(`is UNSET_LOG_FILTER`), never equality, the same discipline Python's own
+`None`/sentinel-object conventions use."""
+
+
+@dataclass(frozen=True)
+class LogListItem:
+    """One `TelemetryStore.list_logs` result row -- a direct, bounded SQL
+    projection of `NormalizedLog` (never a full-row select: `retirement_hmac`/
+    `retirement_key_id`/`tenant_id`/`mapping_version`/etc. are never read
+    for this query at all, not merely dropped at serialization time),
+    matching `log_list_response.schema.json`'s own item shape exactly --
+    `query/api/app.py` is the one place that turns this into the actual
+    JSON response, so a future response-envelope change here never needs
+    a contract compatibility bump (mirrors `EventPage`'s own rationale)."""
+
+    log_id: str
+    project_id: str
+    application_id: str
+    effective_event_time: datetime
+    service_namespace: str | None
+    service_name: str | None
+    environment: str | None
+    trace_id: str | None
+    span_id: str | None
+    severity: str | None
+    body_status: str
+
+
+@dataclass(frozen=True)
+class LogListPage:
+    """`TelemetryStore.list_logs`'s own result -- `EventPage`'s own
+    keyset-pagination shape: newest `effective_event_time` first,
+    `(effective_event_time, log_id)` as the tiebreak/keyset marker
+    (`log_list_response.schema.json`'s own documented stable order).
+    Both keyset columns are non-nullable (`effective_event_time` is
+    `NOT NULL`, `log_id` is the primary key), unlike discovery's own
+    `ObservedServiceKey` -- no null-aware keyset handling is needed
+    here."""
+
+    items: tuple[LogListItem, ...]
     next_position: tuple[datetime, str] | None
