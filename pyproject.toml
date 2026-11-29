@@ -31,6 +31,14 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.0",
     "asyncpg>=0.29.0",
     "alembic>=1.13.0",
+    # ADR-025 Phase 4 item 2: the approved structured capture profile stores
+    # retained log bodies encrypted at rest ("keep message bodies encrypted
+    # at rest", Section 5), which needs real authenticated encryption.
+    # Mirrors `factlama-reliability`'s own identical dependency and its
+    # stated reason -- ADR-020 section 3: "do not implement cryptographic
+    # primitives locally"; `cryptography` is the maintained, widely-audited
+    # implementation this platform defers to, never a hand-rolled AES-GCM.
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]
@@ -85,7 +93,7 @@ api = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["schemas", "sdk", "collector", "storage", "query", "operations"]
+packages = ["schemas", "sdk", "collector", "storage", "query", "operations", "lifecycle", "restore"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -119,7 +127,7 @@ select = [
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["schemas", "sdk", "collector", "storage", "query", "operations"]
+known-first-party = ["schemas", "sdk", "collector", "storage", "query", "operations", "lifecycle"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -139,7 +147,7 @@ module = ["alembic.*", "sqlalchemy.*"]
 ignore_missing_imports = true
 
 [tool.importlinter]
-root_packages = ["schemas", "sdk", "collector", "storage", "query", "operations"]
+root_packages = ["schemas", "sdk", "collector", "storage", "query", "operations", "lifecycle"]
 include_external_packages = true
 
 [[tool.importlinter.contracts]]
@@ -178,6 +186,7 @@ forbidden_modules = ["storage.postgres"]
 ignore_imports = [
     "collector.ingress.bootstrap -> storage.postgres.backend",
     "collector.ingress.bootstrap -> storage.postgres.engine",
+    "collector.ingress.bootstrap -> storage.postgres.incarnation",
 ]
 
 [[tool.importlinter.contracts]]
@@ -192,10 +201,60 @@ forbidden_modules = ["storage.postgres"]
 ignore_imports = [
     "query.api.bootstrap -> storage.postgres.backend",
     "query.api.bootstrap -> storage.postgres.engine",
+    "query.api.bootstrap -> storage.postgres.incarnation",
 ]
 
 [[tool.importlinter.contracts]]
 name = "storage.backend/errors are a pure protocol layer with no vendor imports"
 type = "forbidden"
 source_modules = ["storage.backend", "storage.errors"]
+forbidden_modules = ["sqlalchemy", "asyncpg", "alembic"]
+
+[[tool.importlinter.contracts]]
+# OBS-17 (ADR-025 Phase 1): the LogLifecycleAuthority is a fully
+# independent control plane -- outside every telemetry/content database
+# snapshot, restore script and migration rollback
+# (docs/log-lifecycle-control.md). It must not depend on anything else in
+# this repo, including operations, to keep that independence a real
+# code-level property, not just a deployment-time claim.
+name = "lifecycle is a foundation layer and must not depend on collector, query, storage, sdk, or operations"
+type = "forbidden"
+source_modules = ["lifecycle"]
+forbidden_modules = ["collector", "query", "storage", "sdk", "operations"]
+
+[[tool.importlinter.contracts]]
+# OBS-17, mirroring storage's own collector/query contracts above:
+# admission callers depend on lifecycle.backend's Protocol only, never
+# the concrete lifecycle.postgres adapter -- lifecycle.authority.bootstrap
+# is the one composition root allowed to construct it in this phase.
+# ADR-025 Phase 2: collector.ingress.bootstrap is now wired to the
+# authority too, for /v1/logs' own admission check -- exempted alongside
+# lifecycle.authority.bootstrap's own exemption, the exact seam Phase 1
+# left for this moment. ADR-025 Phase 3 Slice A, independent review
+# (2026-11-24, findings 1/2/5): `storage.postgres.backend`'s own
+# `apply_log_retirements` now depends on `lifecycle.backend`'s Protocol/
+# errors/records too -- a deliberate, scoped exception to storage's own
+# "isolated from lifecycle" default (see `storage/logs.py`'s own note),
+# required because that verification must live in a method a caller can
+# invoke directly, not only in a wrapping route. query.api.bootstrap is
+# the composition root for THIS wiring (constructs the concrete
+# `PostgresLogLifecycleAuthorityStore` reader/client and injects it into
+# `PostgresTelemetryStore`), exempted alongside the others.
+name = "collector/query/operations/storage must depend on lifecycle.backend, not the concrete lifecycle.postgres adapter"
+type = "forbidden"
+source_modules = ["collector", "query", "operations", "storage"]
+forbidden_modules = ["lifecycle.postgres"]
+ignore_imports = [
+    "lifecycle.authority.bootstrap -> lifecycle.postgres.backend",
+    "lifecycle.authority.bootstrap -> lifecycle.postgres.engine",
+    "collector.ingress.bootstrap -> lifecycle.postgres.backend",
+    "collector.ingress.bootstrap -> lifecycle.postgres.engine",
+    "query.api.bootstrap -> lifecycle.postgres.backend",
+    "query.api.bootstrap -> lifecycle.postgres.engine",
+]
+
+[[tool.importlinter.contracts]]
+name = "lifecycle.backend/errors are a pure protocol layer with no vendor imports"
+type = "forbidden"
+source_modules = ["lifecycle.backend", "lifecycle.errors"]
 forbidden_modules = ["sqlalchemy", "asyncpg", "alembic"]
