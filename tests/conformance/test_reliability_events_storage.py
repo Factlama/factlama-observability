@@ -90,6 +90,25 @@ class TestGetReliabilityEvent:
         assert event is not None
         assert event.evaluation_id == "eval-1"
 
+    async def test_context_revision_survives_scoped_storage_read(
+        self, store: PostgresTelemetryStore
+    ) -> None:
+        await store.record_reliability_event(
+            make_event(
+                tenant_id="tenant-a",
+                evaluation_id="eval-context",
+                project_id="proj-a",
+                application_id="app-a",
+                application_context_version="ctx-2026.11",
+            )
+        )
+        event = await store.get_reliability_event(
+            TenantContext(tenant_id="tenant-a", project_id="proj-a", application_id="app-a"),
+            "eval-context",
+        )
+        assert event is not None
+        assert event.application_context_version == "ctx-2026.11"
+
     async def test_missing_evaluation_returns_none(self, store: PostgresTelemetryStore) -> None:
         assert (
             await store.get_reliability_event(TenantContext(tenant_id="tenant-a"), "no-such-eval")

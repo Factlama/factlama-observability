@@ -597,6 +597,23 @@ class TestListEvaluations:
         assert "as_of" in body
         assert [item["event_id"] for item in body["items"]] == ["e1"]
 
+    def test_scoped_revision_is_in_the_event_read_projection(
+        self, client: TestClient, store: FakeTelemetryStore
+    ) -> None:
+        event = make_event(
+            tenant_id="tenant-one",
+            event_id="context-revision",
+            evaluation_id="eval-context",
+            project_id="proj-a",
+            application_id="app-a",
+            application_context_version="ctx-2026.11",
+        )
+        _seed(store, event)
+        response = _list(client, token=TENANT_ONE_KEY)
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["application_context_version"] == "ctx-2026.11"
+
     def test_cross_tenant_isolation(self, client: TestClient, store: FakeTelemetryStore) -> None:
         _seed(store, make_event(tenant_id="tenant-one", event_id="e1"))
         response = _list(client, token=TENANT_TWO_KEY)

@@ -29,6 +29,7 @@ const EVENT_BODY = {
   evaluation_id: "eval-1",
   project_id: "p1",
   application_id: "a1",
+  application_context_version: "ctx-2026.11",
   interaction_id: null,
   trace_id: "b".repeat(32),
   span_id: null,
@@ -100,6 +101,7 @@ describe("EvaluationDetailPage", () => {
 
     await waitFor(() => expect(screen.getByText("COMPLETED")).toBeInTheDocument());
     expect(screen.getByText("PASS")).toBeInTheDocument();
+    expect(screen.getByText("ctx-2026.11")).toBeInTheDocument();
     expect(screen.getByText("groundedness: 0.870")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "b".repeat(32) })).toHaveAttribute(
       "href",

@@ -166,6 +166,10 @@ export function EvaluationDetailPage() {
               </dd>
             </div>
             <div>
+              <dt>Application context revision</dt>
+              <dd>{event.application_context_version ?? "unknown"}</dd>
+            </div>
+            <div>
               <dt>Trace</dt>
               <dd>
                 {event.trace_id ? (

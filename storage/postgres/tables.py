@@ -42,6 +42,7 @@ reliability_events = Table(
     Column("evaluation_id", String(128), nullable=False),
     Column("project_id", String(128), nullable=True),
     Column("application_id", String(128), nullable=True),
+    Column("application_context_version", String(128), nullable=True),
     Column("interaction_id", String(128), nullable=True),
     Column("trace_id", String(128), nullable=True),
     Column("span_id", String(128), nullable=True),

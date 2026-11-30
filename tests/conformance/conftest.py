@@ -166,6 +166,7 @@ def make_event(
     evaluation_id: str = "eval-1",
     project_id: str | None = None,
     application_id: str | None = None,
+    application_context_version: str | None = None,
     trace_id: str | None = None,
     span_id: str | None = None,
     interaction_id: str | None = None,
@@ -182,6 +183,11 @@ def make_event(
         evaluation_id=evaluation_id,
         project_id=project_id,
         application_id=application_id,
+        **(
+            {"application_context_version": application_context_version}
+            if application_context_version is not None
+            else {}
+        ),
         trace_id=trace_id,
         span_id=span_id,
         interaction_id=interaction_id,

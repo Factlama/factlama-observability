@@ -339,6 +339,7 @@ def _event_to_row(event: ReliabilityEvent, received_at: datetime) -> dict[str, A
         "evaluation_id": event.evaluation_id,
         "project_id": event.project_id,
         "application_id": event.application_id,
+        "application_context_version": event.application_context_version,
         "interaction_id": event.interaction_id,
         "trace_id": event.trace_id,
         "span_id": event.span_id,
@@ -370,6 +371,11 @@ def _row_to_event(row: Any) -> ReliabilityEvent:
         evaluation_id=row.evaluation_id,
         project_id=row.project_id,
         application_id=row.application_id,
+        **(
+            {"application_context_version": row.application_context_version}
+            if row.application_context_version is not None
+            else {}
+        ),
         interaction_id=row.interaction_id,
         trace_id=row.trace_id,
         span_id=row.span_id,

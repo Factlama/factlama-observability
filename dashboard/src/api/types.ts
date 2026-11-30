@@ -68,6 +68,7 @@ export interface ReliabilityEvent {
   evaluation_id: string;
   project_id?: string | null;
   application_id?: string | null;
+  application_context_version?: string | null;
   interaction_id?: string | null;
   trace_id?: string | null;
   span_id?: string | null;

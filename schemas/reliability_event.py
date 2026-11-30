@@ -183,6 +183,13 @@ class ReliabilityEvent(BaseModel):
     evaluation_id: str
     project_id: str | None = None
     application_id: str | None = None
+    application_context_version: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        description="ADR-026 application generation-context revision; metadata only.",
+    )
     interaction_id: str | None = None
     trace_id: str | None = None
     span_id: str | None = None
@@ -233,3 +240,32 @@ class ReliabilityEvent(BaseModel):
                 "calibration_class=MIXED requires calibration_classes with at least 2 entries"
             )
         return self
+
+    @model_validator(mode="after")
+    def validate_context_revision_scope(self) -> "ReliabilityEvent":
+        if self.application_context_version is not None and (
+            self.project_id is None or self.application_id is None
+        ):
+            raise ValueError("application_context_version requires project_id and application_id")
+        if self.application_context_version is not None:
+            for field_name, value in (
+                ("project_id", self.project_id),
+                ("application_id", self.application_id),
+            ):
+                if value is None or not 1 <= len(value) <= 128:
+                    raise ValueError(
+                        f"{field_name} must contain 1 to 128 characters when "
+                        "application_context_version is present"
+                    )
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_explicit_null_context_revision(cls, data: object) -> object:
+        if (
+            isinstance(data, dict)
+            and "application_context_version" in data
+            and data["application_context_version"] is None
+        ):
+            raise ValueError("application_context_version must be omitted or a revision ID")
+        return data
