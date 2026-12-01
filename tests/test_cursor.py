@@ -9,7 +9,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import query.api.cursor as cursor_module
-from query.api.cursor import CursorError, decode_cursor, encode_cursor
+from query.api.cursor import (
+    CursorError,
+    decode_cursor,
+    decode_log_list_cursor,
+    encode_cursor,
+    encode_log_list_cursor,
+)
 
 SECRET = "test-secret"
 SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -132,3 +138,130 @@ def test_a_cursor_signed_with_a_different_secret_is_rejected() -> None:
     cursor = _encode(secret="secret-a")
     with pytest.raises(CursorError):
         _decode(cursor, secret="secret-b")
+
+
+EFFECTIVE_EVENT_TIME = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _encode_log_list(**overrides: object) -> str:
+    kwargs: dict[str, object] = {
+        "secret": SECRET,
+        "tenant_id": "tenant-a",
+        "project_id": None,
+        "application_id": None,
+        "filters": {},
+        "since": SINCE,
+        "until": UNTIL,
+        "limit": 50,
+        "effective_event_time": EFFECTIVE_EVENT_TIME,
+        "log_id": "log-1",
+    }
+    kwargs.update(overrides)
+    return encode_log_list_cursor(**kwargs)  # type: ignore[arg-type]
+
+
+def _decode_log_list(
+    cursor: str, **overrides: object
+) -> tuple[datetime, datetime, int, dict, datetime, str]:
+    kwargs: dict[str, object] = {
+        "secret": SECRET,
+        "tenant_id": "tenant-a",
+        "project_id": None,
+        "application_id": None,
+        "filters": {},
+        "since": SINCE,
+        "until": UNTIL,
+        "limit": None,
+    }
+    kwargs.update(overrides)
+    return decode_log_list_cursor(cursor, **kwargs)  # type: ignore[arg-type]
+
+
+class TestLogListCursor:
+    """ADR-025 Phase 4 item 1: `encode_log_list_cursor`/
+    `decode_log_list_cursor`'s own "omitted vs explicit null vs explicit
+    value" filter-binding discipline -- the part genuinely new relative
+    to every other cursor above (window/limit/scope binding and
+    tamper/expiry/version rejection reuse the identical shared
+    `_sign_and_encode`/`_verify_and_decode` machinery already covered
+    exhaustively above)."""
+
+    def test_round_trip_with_no_filters_set(self) -> None:
+        cursor = _encode_log_list(filters={})
+        since, until, limit, filters, effective_event_time, log_id = _decode_log_list(
+            cursor, filters={}
+        )
+        assert (since, until, limit, filters, effective_event_time, log_id) == (
+            SINCE,
+            UNTIL,
+            50,
+            {},
+            EFFECTIVE_EVENT_TIME,
+            "log-1",
+        )
+
+    def test_round_trip_preserves_an_explicit_null_filter(self) -> None:
+        """A filter bound as explicit JSON `null` ("filter for exactly
+        the unknown-value rows") must round-trip as `None`, distinct
+        from the dimension never having been in the filter set at
+        all."""
+        cursor = _encode_log_list(filters={"service_name": None})
+        _, _, _, filters, _, _ = _decode_log_list(cursor, filters={"service_name": None})
+        assert filters == {"service_name": None}
+
+    def test_round_trip_preserves_an_explicit_value_filter(self) -> None:
+        cursor = _encode_log_list(filters={"service_name": "checkout"})
+        _, _, _, filters, _, _ = _decode_log_list(cursor, filters={"service_name": "checkout"})
+        assert filters == {"service_name": "checkout"}
+
+    def test_round_trip_distinguishes_omitted_null_and_empty_string(self) -> None:
+        """Independent review (2026-11-26): "test omitted, null, and ''
+        separately." A literal empty-string filter value is its own
+        third real state, distinct from both omission and explicit
+        null."""
+        cursor = _encode_log_list(filters={"service_name": ""})
+        _, _, _, filters, _, _ = _decode_log_list(cursor, filters={"service_name": ""})
+        assert filters == {"service_name": ""}
+        assert filters["service_name"] is not None
+
+        with pytest.raises(CursorError):
+            _decode_log_list(cursor, filters={"service_name": None})
+
+    def test_a_continuation_request_omitting_a_bound_filter_is_not_checked(self) -> None:
+        """Omitting a filter on continuation means "trust the cursor,"
+        not "clear it" -- the decode call succeeds and returns the
+        cursor's own full bound filter set for the caller to carry
+        forward."""
+        cursor = _encode_log_list(filters={"service_name": "checkout"})
+        _, _, _, filters, _, _ = _decode_log_list(cursor, filters={})
+        assert filters == {"service_name": "checkout"}
+
+    def test_a_continuation_request_resending_a_different_value_is_rejected(self) -> None:
+        cursor = _encode_log_list(filters={"service_name": "checkout"})
+        with pytest.raises(CursorError):
+            _decode_log_list(cursor, filters={"service_name": "billing"})
+
+    def test_a_continuation_request_resending_null_for_a_value_bound_filter_is_rejected(
+        self,
+    ) -> None:
+        """Explicit-null and explicit-value are different bound states
+        for the same dimension -- resending one when the other was
+        bound is a mismatch, not a looser match."""
+        cursor = _encode_log_list(filters={"service_name": "checkout"})
+        with pytest.raises(CursorError):
+            _decode_log_list(cursor, filters={"service_name": None})
+
+    def test_a_continuation_request_resending_a_value_for_a_null_bound_filter_is_rejected(
+        self,
+    ) -> None:
+        cursor = _encode_log_list(filters={"service_name": None})
+        with pytest.raises(CursorError):
+            _decode_log_list(cursor, filters={"service_name": "checkout"})
+
+    def test_a_different_sort_order_cursor_is_rejected(self) -> None:
+        """A cursor minted by a DIFFERENT route's own keyset (e.g.
+        `encode_cursor`'s `SORT_ORDER`) must never decode successfully
+        here."""
+        other_route_cursor = _encode()
+        with pytest.raises(CursorError):
+            _decode_log_list(other_route_cursor, filters={})

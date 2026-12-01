@@ -447,13 +447,21 @@ class TestMappingProfileReplay:
         def v2_mapper(attrs: object) -> otlp_attribute_mapping.MappedSpanAttributes:
             return replace(v1_mapper(attrs), provider_id="canonical-provider")  # type: ignore[arg-type]
 
+        # Independent review (2026-11-25, finding 6): `MAPPING_VERSION`
+        # is now "factlama-genai-2" (bumped for Phase 4's own,
+        # unrelated reason -- see `otlp_attribute_mapping`'s own
+        # comment), so `first`, posted above with no override, is
+        # already stored under THAT version -- this test's own
+        # hypothetical "next" version must be a version beyond it
+        # ("factlama-genai-3"), never one that collides with and
+        # overwrites the real, already-stored identity's own profile.
         monkeypatch.setattr(
             otlp_attribute_mapping,
             "_MAPPING_PROFILES",
-            {**otlp_attribute_mapping._MAPPING_PROFILES, "factlama-genai-2": v2_mapper},
+            {**otlp_attribute_mapping._MAPPING_PROFILES, "factlama-genai-3": v2_mapper},
         )
-        monkeypatch.setattr(otlp_attribute_mapping, "MAPPING_VERSION", "factlama-genai-2")
-        monkeypatch.setattr(otlp_module, "MAPPING_VERSION", "factlama-genai-2")
+        monkeypatch.setattr(otlp_attribute_mapping, "MAPPING_VERSION", "factlama-genai-3")
+        monkeypatch.setattr(otlp_module, "MAPPING_VERSION", "factlama-genai-3")
         monkeypatch.setattr(otlp_module, "map_span_attributes", v2_mapper)
 
         second = _post(client, _build_request_body([wire]))

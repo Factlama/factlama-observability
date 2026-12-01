@@ -27,7 +27,10 @@ def test_pinned_identity_is_independent_of_the_protobuf_package_version() -> Non
     """The one thing this test exists to pin down: these are fixed
     constants, not derived from opentelemetry-proto's own version."""
     assert SEMCONV_VERSION == "1.37.0"
-    assert MAPPING_VERSION == "factlama-genai-1"
+    # Independent review (2026-11-25, finding 6): bumped from
+    # "factlama-genai-1" when Phase 4 added service fields to
+    # NormalizedSpan's own content-hash projection.
+    assert MAPPING_VERSION == "factlama-genai-2"
 
 
 class TestOperationType:

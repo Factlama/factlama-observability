@@ -53,3 +53,30 @@ class TestMixedCalibrationClass:
             **_base_kwargs(calibration_class="MIXED", calibration_classes=["class-1", "class-2"])
         )
         assert event.calibration_classes == ["class-1", "class-2"]
+
+
+class TestApplicationContextVersion:
+    def test_scoped_context_revision_is_accepted(self) -> None:
+        event = ReliabilityEvent(
+            **_base_kwargs(
+                project_id="project-a",
+                application_id="app-a",
+                application_context_version="ctx-2026.11",
+            )
+        )
+        assert event.application_context_version == "ctx-2026.11"
+
+    def test_context_revision_requires_project_and_application(self) -> None:
+        with pytest.raises(ValidationError, match="requires project_id and application_id"):
+            ReliabilityEvent(**_base_kwargs(application_context_version="ctx-2026.11"))
+
+    @pytest.mark.parametrize("value", [None, "", "ctx/rev", "x" * 129])
+    def test_invalid_context_revision_is_rejected(self, value: str | None) -> None:
+        with pytest.raises(ValidationError):
+            ReliabilityEvent(
+                **_base_kwargs(
+                    project_id="project-a",
+                    application_id="app-a",
+                    application_context_version=value,
+                )
+            )

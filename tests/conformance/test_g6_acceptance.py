@@ -14,6 +14,7 @@ both services observing and recovering from the *same* real outage
 together, not re-running the full admin-SQL reproduction a third time.
 """
 
+import base64
 import json
 from collections.abc import Iterator
 from typing import Any
@@ -55,6 +56,16 @@ def live_apps(
             }
         ),
     )
+    # ADR-025 Phase 2: the collector's real lifespan now also requires a
+    # working LogLifecycleAuthority reader and retirement-key
+    # configuration before it will start at all -- see
+    # test_bootstrap_integration.py's own fixture for why reusing this
+    # same container is sufficient.
+    monkeypatch.setenv("FACTLAMA_LOG_AUTHORITY_DATABASE_URL", f"postgresql+asyncpg://{rest}")
+    test_retirement_key_b64 = base64.b64encode(b"\x11" * 32).decode()
+    monkeypatch.setenv("FACTLAMA_LOG_RETIREMENT_KEYS", f'{{"k1": "{test_retirement_key_b64}"}}')
+    monkeypatch.setenv("FACTLAMA_LOG_RETIREMENT_ACTIVE_KEY_ID", "k1")
+    monkeypatch.setenv("FACTLAMA_LOG_BATCH_DIGEST_SECRET", base64.b64encode(b"\x22" * 32).decode())
     get_collector_settings.cache_clear()
     get_query_settings.cache_clear()
     try:

@@ -9,6 +9,7 @@ proves persistence correctness against -- mirrors
 `factlama-reliability/tests/conformance/test_bootstrap_integration.py`.
 """
 
+import base64
 from collections.abc import Iterator
 
 import pytest
@@ -38,6 +39,17 @@ def live_app_client(
     monkeypatch.setenv(
         "FACTLAMA_TENANT_CREDENTIALS", '{"live-tenant-key": {"tenant_id": "tenant-live"}}'
     )
+    # ADR-025 Phase 2: the collector's real lifespan now also requires a
+    # working LogLifecycleAuthority reader and retirement-key
+    # configuration before it will start at all (even for tests that
+    # never touch /v1/logs) -- reusing the same container is sufficient
+    # here since none of these tests exercise lifecycle/retirement
+    # behavior, only that bootstrap succeeds.
+    monkeypatch.setenv("FACTLAMA_LOG_AUTHORITY_DATABASE_URL", f"postgresql+asyncpg://{rest}")
+    test_retirement_key_b64 = base64.b64encode(b"\x11" * 32).decode()
+    monkeypatch.setenv("FACTLAMA_LOG_RETIREMENT_KEYS", f'{{"k1": "{test_retirement_key_b64}"}}')
+    monkeypatch.setenv("FACTLAMA_LOG_RETIREMENT_ACTIVE_KEY_ID", "k1")
+    monkeypatch.setenv("FACTLAMA_LOG_BATCH_DIGEST_SECRET", base64.b64encode(b"\x22" * 32).decode())
     get_settings.cache_clear()
     try:
         with TestClient(app) as client:

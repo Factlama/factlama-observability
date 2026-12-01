@@ -6,13 +6,18 @@ receiver, once blocked on a canonical `AITrace`/span schema that now
 exists in `contracts/v0.1`.
 """
 
+import hashlib
+import hmac as hmac_module
 import json
 import logging
+from collections import Counter as RejectionCounter
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import datetime, timezone
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceResponse
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceResponse
 from prometheus_client import Counter
 from pydantic import ValidationError
@@ -26,14 +31,28 @@ from collector.ingress.otlp import (
     parse_request_body,
     parse_span,
 )
+from collector.ingress.otlp_log import (
+    LogParseError,
+    ScopeMappingError,
+    parse_log_record,
+    parse_log_request_body,
+)
 from collector.ingress.settings import Settings, get_settings
+from collector.processing.log_attribute_mapping import (
+    map_log_resource_attributes,
+    map_self_declared_log_scope,
+)
+from lifecycle.backend import LogLifecycleAuthorityReader
 from operations.concurrency import ConcurrencyLimiter, PerTenantConcurrencyLimiter
+from operations.log_admission import DeploymentAdmissionGate, is_tenant_admitted
 from operations.metrics import install_metrics
 from operations.request_deadline import RequestDeadlineMiddleware
+from schemas.log_enums import LogIngestionRejectionReason
 from schemas.reliability_event import ReliabilityEvent
 from schemas.tenancy import TenantContext
 from storage.backend import TelemetryStore
 from storage.errors import ClaimSummaryConflictError, StorageUnavailableError
+from storage.logs import LogBatchResult, LogIngestionCandidate
 from storage.spans import SpanRecordOutcome
 
 logger = logging.getLogger(__name__)
@@ -60,6 +79,22 @@ OTLP_SPANS_TOTAL = Counter(
     "Total OTLP span ingestion outcomes, by outcome (accepted, duplicate, rejected). "
     "A conflict (same identity, different content) counts as rejected.",
     ["outcome"],
+    registry=_metrics_registry,
+)
+
+# ADR-025 Phase 2.
+OTLP_LOGS_TOTAL = Counter(
+    "obs_otlp_logs_total",
+    "Total OTLP log ingestion outcomes, by outcome (accepted, duplicate, rejected).",
+    ["outcome"],
+    registry=_metrics_registry,
+)
+
+UNSUPPORTED_LOG_BODY_TOTAL = Counter(
+    "obs_unsupported_log_body_total",
+    "Total accepted log records whose body was a non-string (structured/binary) type, "
+    "persisted as metadata-only with body_status=NOT_CAPTURED. docs/collector.md: "
+    "an informational subset of accepted_count, never of rejected.",
     registry=_metrics_registry,
 )
 
@@ -124,6 +159,46 @@ async def _enforce_concurrency_limit(
         return await call_next(request)
     finally:
         await limiter.exit()
+
+
+_ADR025_ADMISSION_PATHS = frozenset({"/v1/logs"})
+"""ADR-025 Phase 1 left this include-list empty, deferring wiring to
+"the first route that actually needs it" -- /v1/logs, built in Phase 2."""
+
+
+@app.middleware("http")
+async def _enforce_deployment_admission(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """Phase 1's `DeploymentAdmissionGate.is_admitted()` is a live,
+    uncached check against the authority on every call -- see that
+    class's own docstring for why caching it was rejected. Denies with a
+    retryable 503, never silently admitting a request while the
+    authority's own freshness is unknown."""
+    if request.url.path not in _ADR025_ADMISSION_PATHS:
+        return await call_next(request)
+    gate: DeploymentAdmissionGate = request.app.state.admission_gate
+    if not await gate.is_admitted():
+        error = IngressError(
+            IngressErrorCode.DEPENDENCY_UNAVAILABLE,
+            "this deployment is not currently admitted to serve log traffic",
+        )
+        INGRESS_EVENTS_TOTAL.labels(outcome=error.code.value).inc()
+        return JSONResponse(status_code=error.status_code, content=error.to_body())
+    return await call_next(request)
+
+
+async def enforce_tenant_log_admission(
+    request: Request, tenant: Annotated[TenantContext, Depends(authenticate_tenant)]
+) -> None:
+    """The per-tenant counterpart to `_enforce_deployment_admission`'s
+    deployment-wide gate -- `operations.log_admission.is_tenant_admitted`
+    requires explicit enrollment (independent review finding 3: absence
+    of a retirement row is not authorization); an unenrolled tenant is
+    denied, never admitted by default."""
+    reader: LogLifecycleAuthorityReader = request.app.state.lifecycle_reader
+    if not await is_tenant_admitted(reader, tenant.tenant_id):
+        raise IngressError(IngressErrorCode.FORBIDDEN, "tenant is not admitted for log ingestion")
 
 
 def _build_deadline_timeout_response() -> tuple[int, bytes]:
@@ -377,6 +452,11 @@ async def receive_otlp_traces(
         resource_attributes, resource_dropped = map_resource_attributes(resource)
         if resource_dropped:
             DROPPED_ATTRIBUTES_TOTAL.labels(scope="resource").inc(resource_dropped)
+        # Phase 4 (ADR-025 discovery): the exact same recognized-attribute
+        # extraction logs already use for service.namespace/service.name/
+        # deployment.environment.name -- reused, not duplicated, since
+        # it operates on the same raw OTLP resource attributes either way.
+        mapped_resource = map_log_resource_attributes(resource.attributes)
         for otlp_span in resource_spans:
             try:
                 # F2 (review-evidence/g6-coverage-fix-review-2026-10-25):
@@ -398,6 +478,9 @@ async def receive_otlp_traces(
                     resource_attributes=resource_attributes,
                     tenant=tenant,
                     mapping_profile_override=mapping_profile,
+                    service_namespace=mapped_resource.service_namespace,
+                    service_name=mapped_resource.service_name,
+                    environment=mapped_resource.environment,
                 )
                 if span_dropped:
                     DROPPED_ATTRIBUTES_TOTAL.labels(scope="span").inc(span_dropped)
@@ -438,3 +521,166 @@ async def receive_otlp_traces(
     return Response(
         content=response.SerializeToString(), media_type="application/x-protobuf", status_code=200
     )
+
+
+def _compute_log_batch_digest(secret: bytes, raw_body: bytes) -> str:
+    """`docs/collector.md`: "a digest of the raw OTLP request bytes" --
+    server-keyed, same keying discipline as every other digest this
+    platform computes over client-supplied content."""
+    return hmac_module.new(secret, raw_body, hashlib.sha256).hexdigest()
+
+
+_MAX_LOG_ERROR_MESSAGE_BYTES = 512
+
+
+def _build_log_error_message(rejected: dict[LogIngestionRejectionReason, int]) -> str:
+    """`docs/collector.md`: "a bounded (at most 512 UTF-8 bytes),
+    deterministically-ordered plain-text summary built only from the
+    closed LogIngestionRejectionReason vocabulary and their counts.\""""
+    parts = [
+        f"{count} {reason.value}"
+        for reason, count in sorted(rejected.items(), key=lambda item: item[0].value)
+        if count
+    ]
+    message = ", ".join(parts)
+    return message.encode()[:_MAX_LOG_ERROR_MESSAGE_BYTES].decode(errors="ignore")
+
+
+def _build_log_response(result: LogBatchResult) -> Response:
+    response = ExportLogsServiceResponse()
+    total_rejected = sum(result.rejected.values())
+    if total_rejected:
+        response.partial_success.rejected_log_records = total_rejected
+        response.partial_success.error_message = _build_log_error_message(result.rejected)
+    return Response(
+        content=response.SerializeToString(), media_type="application/x-protobuf", status_code=200
+    )
+
+
+def _record_log_batch_metrics(result: LogBatchResult) -> None:
+    """The single place every log outcome (whether freshly computed or
+    replayed verbatim from a digest match) is counted exactly once --
+    mirrors `handle_ingress_error`'s own "exactly once by its own code"
+    discipline, avoiding the double-count a per-record increment during
+    parsing plus a second one here would otherwise risk."""
+    if result.accepted_count:
+        OTLP_LOGS_TOTAL.labels(outcome="accepted").inc(result.accepted_count)
+    if result.duplicate_count:
+        OTLP_LOGS_TOTAL.labels(outcome="duplicate").inc(result.duplicate_count)
+    for count in result.rejected.values():
+        if count:
+            OTLP_LOGS_TOTAL.labels(outcome="rejected").inc(count)
+    if result.unsupported_body_count:
+        UNSUPPORTED_LOG_BODY_TOTAL.inc(result.unsupported_body_count)
+
+
+@app.post("/v1/logs")
+async def receive_otlp_logs(
+    request: Request,
+    tenant: Annotated[TenantContext, Depends(authenticate_tenant)],
+    _tenant_admitted: Annotated[None, Depends(enforce_tenant_log_admission)],
+    _tenant_quota: Annotated[None, Depends(enforce_tenant_concurrency_limit)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    store: Annotated[TelemetryStore, Depends(get_telemetry_store)],
+) -> Response:
+    """ADR-025's OTLP log ingress. A recognized byte-identical retry
+    (the 24-hour batch digest) never reaches normalization at all and
+    returns its original stored outcome verbatim
+    (`store.check_log_batch_digest`). Malformed Protobuf or an oversized
+    batch rejects the whole request before anything is normalized; a
+    problem with one record inside an otherwise-valid batch only rejects
+    that record, counted in `partial_success.rejected_log_records` --
+    every record that did validate, and was not already permanently
+    retired, is still persisted."""
+    _require_protobuf_content_type(request)
+    _enforce_content_length_limit(request, settings.otlp_max_body_bytes)
+    body = await _read_body_within_limit(request, settings.otlp_max_body_bytes)
+
+    assert settings.log_batch_digest_secret is not None  # enforced at startup (bootstrap.lifespan)
+    digest = _compute_log_batch_digest(settings.log_batch_digest_secret, body)
+
+    try:
+        cached = await store.check_log_batch_digest(tenant_id=tenant.tenant_id, digest=digest)
+    except StorageUnavailableError as exc:
+        raise IngressError(
+            IngressErrorCode.DEPENDENCY_UNAVAILABLE,
+            "durable storage is temporarily unavailable",
+        ) from exc
+    if cached is not None:
+        _record_log_batch_metrics(cached)
+        return _build_log_response(cached)
+
+    try:
+        batch = parse_log_request_body(body)
+    except LogParseError as exc:
+        raise IngressError(IngressErrorCode.INVALID_ARGUMENT, str(exc)) from exc
+
+    if batch.total_log_count > settings.otlp_max_logs_per_batch:
+        raise IngressError(
+            IngressErrorCode.INVALID_ARGUMENT,
+            f"batch of {batch.total_log_count} log records exceeds the "
+            f"{settings.otlp_max_logs_per_batch}-record limit",
+        )
+
+    received_at = datetime.now(timezone.utc)
+    candidates: list[LogIngestionCandidate] = []
+    pre_rejected: RejectionCounter[LogIngestionRejectionReason] = RejectionCounter()
+
+    assert settings.log_retirement_active_key_id is not None  # enforced at startup
+    for resource, resource_log_records in batch.resource_groups:
+        mapped_resource = map_log_resource_attributes(resource.attributes)
+        # Independent review (2026-11-23): the resource's own
+        # self-declared scope attributes must be checked too, not just
+        # the log record's -- computed once per resource group, same as
+        # `mapped_resource` above.
+        resource_self_declared = map_self_declared_log_scope(resource.attributes)
+        for otlp_record in resource_log_records:
+            try:
+                parsed = parse_log_record(
+                    otlp_record,
+                    mapped_resource=mapped_resource,
+                    resource_self_declared=resource_self_declared,
+                    tenant=tenant,
+                    bindings=settings.service_scope_bindings,
+                    active_scope_mapping_version=settings.service_scope_active_mapping_version,
+                    retirement_keys=settings.log_retirement_keys,
+                    active_retirement_key_id=settings.log_retirement_active_key_id,
+                    received_at=received_at,
+                    capture_templates=settings.log_capture_templates,
+                    capture_enabled=settings.log_content_capture_enabled,
+                )
+            except ScopeMappingError as exc:
+                pre_rejected[exc.reason] += 1
+                continue
+            except LogParseError:
+                pre_rejected[LogIngestionRejectionReason.VALIDATION_FAILED] += 1
+                continue
+
+            if parsed.dropped_attribute_count:
+                DROPPED_ATTRIBUTES_TOTAL.labels(scope="log_record").inc(
+                    parsed.dropped_attribute_count
+                )
+            candidates.append(
+                LogIngestionCandidate(
+                    normalized_log=parsed.normalized_log,
+                    content=parsed.content,
+                    retirement_identity_aliases=parsed.retirement_identity_aliases,
+                    unsupported_body=parsed.unsupported_body,
+                )
+            )
+
+    try:
+        result = await store.commit_log_batch(
+            tenant_id=tenant.tenant_id,
+            digest=digest,
+            candidates=candidates,
+            pre_rejected=dict(pre_rejected),
+        )
+    except StorageUnavailableError as exc:
+        raise IngressError(
+            IngressErrorCode.DEPENDENCY_UNAVAILABLE,
+            "durable storage is temporarily unavailable",
+        ) from exc
+
+    _record_log_batch_metrics(result)
+    return _build_log_response(result)

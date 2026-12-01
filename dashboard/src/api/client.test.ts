@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getEvaluation, getEvaluationAggregates, getTrace, listEvaluations } from "./client";
+import {
+  getEvaluation,
+  getEvaluationAggregates,
+  getTrace,
+  listEvaluations,
+  listLogs,
+  listObservedServices,
+} from "./client";
 import { ApiError } from "./errors";
 
 const CREDENTIALS = { baseUrl: "http://query.test", apiKey: "test-key" };
@@ -87,5 +94,95 @@ describe("client", () => {
     const calledUrl = fetchMock.mock.calls[0][0] as string;
     expect(calledUrl).toContain("since=2026-01-01T00%3A00%3A00Z");
     expect(calledUrl).toContain("limit=10");
+  });
+
+  it("encodes query parameters for listObservedServices", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        schema_version: "0.1",
+        window: {},
+        generated_at: "",
+        entries: [],
+        truncated: false,
+        next_cursor: null,
+      }),
+    );
+
+    await listObservedServices(CREDENTIALS, {
+      since: "2026-01-01T00:00:00Z",
+      projectId: "proj-a",
+    });
+
+    const calledUrl = fetchMock.mock.calls[0][0] as string;
+    expect(calledUrl).toBe(
+      "http://query.test/v0.1/ai/logs/services?since=2026-01-01T00%3A00%3A00Z&project_id=proj-a",
+    );
+  });
+
+  it("sends listLogs as a POST with a JSON body, never a query string", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue(
+      jsonResponse({ schema_version: "0.1", window: {}, items: [], next_cursor: null }),
+    );
+
+    await listLogs(CREDENTIALS, {
+      since: "2026-01-01T00:00:00Z",
+      until: "2026-01-02T00:00:00Z",
+      serviceName: "checkout",
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://query.test/v0.1/ai/logs/list",
+      expect.objectContaining({
+        method: "POST",
+        headers: { Authorization: "Bearer test-key", "Content-Type": "application/json" },
+      }),
+    );
+    const sentBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(sentBody).toEqual({
+      window: { since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z" },
+      service_name: "checkout",
+    });
+  });
+
+  it("sends an explicit null filter for listLogs distinctly from omitting it", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue(
+      jsonResponse({ schema_version: "0.1", window: {}, items: [], next_cursor: null }),
+    );
+
+    await listLogs(CREDENTIALS, {
+      since: "2026-01-01T00:00:00Z",
+      until: "2026-01-02T00:00:00Z",
+      serviceName: null,
+    });
+
+    const sentBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(sentBody).toHaveProperty("service_name", null);
+  });
+
+  it("omits listLogs filter fields entirely rather than sending an empty string", async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockResolvedValue(
+      jsonResponse({ schema_version: "0.1", window: {}, items: [], next_cursor: null }),
+    );
+
+    await listLogs(CREDENTIALS, { since: "2026-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z" });
+
+    const sentBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(sentBody).not.toHaveProperty("service_name");
+    expect(sentBody).not.toHaveProperty("service_namespace");
+    expect(sentBody).not.toHaveProperty("environment");
+  });
+
+  it("maps a listLogs 400 (e.g. window exceeding the 90-day bound) to a server ApiError", async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      jsonResponse({ error: { message: "the time window must not exceed 90 days" } }, 400),
+    );
+
+    await expect(
+      listLogs(CREDENTIALS, { since: "2020-01-01T00:00:00Z", until: "2026-01-02T00:00:00Z" }),
+    ).rejects.toMatchObject({ kind: "server", status: 400 });
   });
 });

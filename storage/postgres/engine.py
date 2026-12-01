@@ -11,6 +11,8 @@ per process.
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from storage.postgres.schema_compatibility import write_path_schema_problems
+
 
 class StorageConfigurationError(Exception):
     """Raised when `FACTLAMA_DATABASE_URL` is missing or not a
@@ -60,14 +62,43 @@ def create_storage_engine(
     )
 
 
+class SchemaIncompatibleError(RuntimeError):
+    """This database is reachable but its schema cannot accept the writes
+    this build performs. Distinct from a connectivity failure: retrying
+    will never help, and an operator must run migrations."""
+
+
 async def check_ready(engine: AsyncEngine) -> None:
-    """Confirm the engine can actually reach the database. Raises whatever
-    the driver raises on failure -- a caller wires this into `/health/ready`
-    or a storage-write failure path, which decides how to surface it; this
-    function's only job is to fail loudly rather than mask a dead database
-    as a passing readiness check."""
+    """Confirm the engine can actually reach the database AND that its
+    schema supports this build's write path. Raises whatever the driver
+    raises on a connectivity failure, or `SchemaIncompatibleError` for an
+    incompatible schema -- a caller wires this into `/health/ready` or a
+    storage-write failure path, which decides how to surface it; this
+    function's only job is to fail loudly rather than mask an unusable
+    database as a passing readiness check.
+
+    Independent review (2026-11-27, round 4, finding 2, High): the schema
+    half is why this is not just `SELECT 1`. A promoted restore candidate
+    carrying a pre-0013 alias constraint answered `SELECT 1` perfectly
+    and reported ready, then returned 503 for every single `/v1/logs`
+    request -- readiness was asserting something it had never checked.
+    This is deliberately a LIVE check rather than a one-time startup
+    gate, because the schema genuinely can change under a running
+    process: that is exactly what a promotion does."""
     async with engine.connect() as conn:
         await conn.execute(text("SELECT 1"))
+        # The schema checks now include real write probes (round 7,
+        # finding 5), so this connection's implicitly-begun transaction
+        # is ALWAYS rolled back, whatever they found -- readiness must
+        # never leave a row behind.
+        try:
+            problems = await write_path_schema_problems(conn)
+        finally:
+            await conn.rollback()
+    if problems:
+        raise SchemaIncompatibleError(
+            "database schema cannot accept this build's writes: " + " ".join(problems)
+        )
 
 
 async def close_engine(engine: AsyncEngine) -> None:

@@ -25,7 +25,42 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Factlama/factlama-architecture
-          ref: e2a022e8187e72708a224ac29d5cc8575b004af2
+          # Bumped 2026-11-29, resolving the pin-bump requirement this
+          # block carried since 2026-11-27. The previous revision predated
+          # `factlama-observability/contracts/` entirely -- the structured-
+          # capture reference, the ingestion-watermark reference, and the
+          # discovery/list/search/cursor/audit schemas and fixtures were
+          # all untracked in factlama-architecture, so every suite that
+          # validates against them raised in CI rather than skipping
+          # silently (independent review finding 5, working as intended).
+          #
+          # This revision is the one that publishes them, and it also
+          # carries the two ADR-025 Phase 4 contract updates the search
+          # work depends on: `deployment_generation` on
+          # log_search_cursor.schema.json, and the reconciled
+          # log_content_access_audit.schema.json that
+          # tests/conformance/test_adr025_log_search.py projects real
+          # stored rows through.
+          #
+          # NOT YET PUBLISHED (confirmed by independent review
+          # 2026-11-29: this ref is absent from factlama-architecture's
+          # GitHub refs). It is a commit on the local
+          # `adr025-phase4-complete-phase5-run` branch, which has not
+          # been pushed, so **this job will fail at checkout until that
+          # branch is published**.
+          #
+          # That is deliberate, and better than the alternatives. Pinning
+          # back to a published-but-older revision would quietly restore
+          # the state where the suites validating against
+          # `factlama-observability/contracts/` raise in CI for a reason
+          # nobody can see; pinning to a branch NAME would reintroduce
+          # the silent drift this block has always existed to prevent. A
+          # checkout error naming a missing ref is the loud, accurate
+          # failure.
+          #
+          # Re-pin to the merge commit if the branch is squashed or
+          # rebased on merge.
+          ref: 5c14aefb8388696454cce15057784ed9b92f45da
           path: factlama-architecture
 
       - uses: actions/setup-python@v5
@@ -42,7 +77,7 @@ jobs:
         run: ruff format --check .
 
       - name: Type check (mypy)
-        run: mypy schemas sdk collector storage query operations
+        run: mypy schemas sdk collector storage query operations lifecycle restore
 
       - name: Dependency-boundary check (import-linter)
         run: lint-imports
@@ -53,9 +88,18 @@ jobs:
       # daemon ubuntu-latest runners already have -- no `services:` block
       # needed.
       - name: Tests (pytest), including the OBS-03 contract fixture suite and OBS-06 storage conformance
-        run: pytest --cov=schemas --cov=sdk --cov=collector --cov=storage --cov=query --cov=operations --cov-report=term-missing
+        run: pytest --cov=schemas --cov=sdk --cov=collector --cov=storage --cov=query --cov=operations --cov=lifecycle --cov=restore --cov-report=term-missing
         env:
           FACTLAMA_CONTRACTS_DIR: ${{ github.workspace }}/factlama-architecture/contracts/v0.1
+          # Independent review (2026-11-27, finding 5): four suites that
+          # validate against factlama-architecture resolved it only at the
+          # LOCAL three-repo path (beside this repo) and skipped when it was
+          # absent -- so every one of them silently skipped here, where the
+          # checkout above lands INSIDE the workspace. `tests/architecture_repo.py`
+          # now resolves both layouts and, because CI is detected, RAISES
+          # rather than skipping. This variable makes the root explicit
+          # instead of relying on that detection.
+          FACTLAMA_ARCHITECTURE_DIR: ${{ github.workspace }}/factlama-architecture
 
   dashboard:
     runs-on: ubuntu-latest

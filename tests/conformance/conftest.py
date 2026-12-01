@@ -19,6 +19,9 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine
 from testcontainers.community.postgres import PostgresContainer
 
+from lifecycle.postgres.backend import PostgresLogLifecycleAuthorityStore
+from lifecycle.postgres.engine import create_authority_engine
+from lifecycle.postgres.tables import metadata as lifecycle_metadata
 from schemas.normalized_span import NormalizedSpan, OperationType, SpanStatus
 from schemas.reliability_event import (
     ClaimSummary,
@@ -60,8 +63,101 @@ async def engine(postgres_container: PostgresContainer) -> AsyncIterator[AsyncEn
 
 
 @pytest_asyncio.fixture
-async def store(engine: AsyncEngine) -> PostgresTelemetryStore:
-    return PostgresTelemetryStore(engine)
+async def store(engine: AsyncEngine, lifecycle_engine: AsyncEngine) -> PostgresTelemetryStore:
+    """ADR-025 Phase 3 Slice A, independent review (2026-11-24, findings
+    1/2/5): `apply_log_retirements` now requires a real authority
+    connection to verify/reconcile against -- every conformance test
+    using this fixture gets one wired to the SAME `lifecycle_engine`
+    fixture other tests already share, matching what a real production
+    `PostgresTelemetryStore` always has (`query.api.bootstrap`). Tests
+    with nothing to do with log retirement are unaffected; the
+    `lifecycle_postgres_container` session fixture is created once
+    regardless, not per-test."""
+    return PostgresTelemetryStore(
+        engine, authority_client=PostgresLogLifecycleAuthorityStore(lifecycle_engine)
+    )
+
+
+@pytest.fixture(scope="session")
+def lifecycle_postgres_container() -> AsyncIterator[PostgresContainer]:
+    """OBS-17 (ADR-025 Phase 1): a SECOND, independent real PostgreSQL
+    instance for the LogLifecycleAuthority's own control database --
+    deliberately separate from `postgres_container` above, the same way
+    the authority's own database must be a separate deployment from the
+    telemetry database in production."""
+    with PostgresContainer("postgres:16-alpine") as container:
+        yield container
+
+
+@pytest_asyncio.fixture
+async def lifecycle_engine(
+    lifecycle_postgres_container: PostgresContainer,
+) -> AsyncIterator[AsyncEngine]:
+    eng = create_authority_engine(_asyncpg_url(lifecycle_postgres_container))
+    async with eng.begin() as conn:
+        await conn.run_sync(lifecycle_metadata.drop_all)
+        await conn.run_sync(lifecycle_metadata.create_all)
+    yield eng
+    await eng.dispose()
+
+
+@pytest.fixture(scope="session")
+def candidate_postgres_container() -> AsyncIterator[PostgresContainer]:
+    """ADR-025 Phase 3 Slice B: a THIRD, independent real PostgreSQL
+    instance standing in for an isolated restore candidate -- a restored
+    backup is physically just another instance of the exact telemetry
+    schema, so this reuses `storage/postgres/tables.py`'s own `metadata`
+    exactly like `engine`/`store` above, never a dedicated schema."""
+    with PostgresContainer("postgres:16-alpine") as container:
+        yield container
+
+
+@pytest_asyncio.fixture
+async def candidate_engine(
+    candidate_postgres_container: PostgresContainer,
+) -> AsyncIterator[AsyncEngine]:
+    eng = create_storage_engine(_asyncpg_url(candidate_postgres_container))
+    async with eng.begin() as conn:
+        await conn.run_sync(metadata.drop_all)
+        await conn.run_sync(metadata.create_all)
+    yield eng
+    await eng.dispose()
+
+
+@pytest_asyncio.fixture
+async def candidate_store(candidate_engine: AsyncEngine) -> PostgresTelemetryStore:
+    """No `authority_client` -- the candidate reconciliation runner
+    never calls `apply_log_retirements` (the LIVE telemetry database's
+    own apply path, gated on a `FENCED` live deployment); it calls the
+    candidate-specific `install_retirement_guard_for_candidate`/
+    `purge_candidate_tenant_footprint` methods instead, neither of which
+    touches an authority client at all."""
+    return PostgresTelemetryStore(candidate_engine)
+
+
+class AcceptAllEvidenceVerifier:
+    """Test-only double standing in for a real Phase 2/3 quiescence/
+    readiness verifier, which does not exist yet. Approves every
+    submission unconditionally -- production code must NEVER default to
+    this; see `lifecycle.postgres.backend.AlwaysDenyEvidenceVerifier`,
+    the real, fail-closed default. Exercised directly, without this
+    override, in `test_lifecycle_authority_store.py`'s own
+    `TestEvidenceVerificationDefaultsToDenied`."""
+
+    async def verify(self, *, deployment_id: str, operation: str, evidence_ids: list[str]) -> bool:
+        return True
+
+
+@pytest_asyncio.fixture
+async def authority_store(lifecycle_engine: AsyncEngine) -> PostgresLogLifecycleAuthorityStore:
+    """Wired with an always-approving evidence verifier so existing
+    fencing-completion tests can exercise the full SERVING<->FENCING<->
+    FENCED cycle -- the fail-closed PRODUCTION default
+    (`AlwaysDenyEvidenceVerifier`) is proven separately, against a
+    store constructed WITHOUT this override."""
+    return PostgresLogLifecycleAuthorityStore(
+        lifecycle_engine, evidence_verifier=AcceptAllEvidenceVerifier()
+    )
 
 
 def make_event(
@@ -70,6 +166,7 @@ def make_event(
     evaluation_id: str = "eval-1",
     project_id: str | None = None,
     application_id: str | None = None,
+    application_context_version: str | None = None,
     trace_id: str | None = None,
     span_id: str | None = None,
     interaction_id: str | None = None,
@@ -86,6 +183,11 @@ def make_event(
         evaluation_id=evaluation_id,
         project_id=project_id,
         application_id=application_id,
+        **(
+            {"application_context_version": application_context_version}
+            if application_context_version is not None
+            else {}
+        ),
         trace_id=trace_id,
         span_id=span_id,
         interaction_id=interaction_id,
@@ -117,6 +219,9 @@ def make_span(
     provider_id: str | None = None,
     model_id: str | None = None,
     model_version: str | None = None,
+    service_namespace: str | None = None,
+    service_name: str | None = None,
+    environment: str | None = None,
 ) -> NormalizedSpan:
     now = datetime.now(timezone.utc)
     return NormalizedSpan(
@@ -138,4 +243,7 @@ def make_span(
         provider_id=provider_id,
         model_id=model_id,
         model_version=model_version,
+        service_namespace=service_namespace,
+        service_name=service_name,
+        environment=environment,
     )

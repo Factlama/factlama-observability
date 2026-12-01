@@ -28,6 +28,7 @@ import { getTrace } from "../api/client";
 import type { AITrace, NormalizedSpan } from "../api/types";
 import { AsyncSection } from "../components/AsyncSection";
 import { useApiConfig } from "../lib/apiConfig";
+import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
 function RagAgentPanel({ spans }: { spans: NormalizedSpan[] }) {
@@ -67,7 +68,7 @@ function RagAgentPanel({ spans }: { spans: NormalizedSpan[] }) {
             {retrievalSpans.map((span) => (
               <tr key={span.span_id}>
                 <td>{span.span_id}</td>
-                <td>{span.status}</td>
+                <td data-tone={statusTone(span.status)}>{span.status}</td>
                 <td>
                   {span.provider_id ?? "unknown"} / {span.model_id ?? "unknown"}
                 </td>
@@ -97,7 +98,7 @@ function RagAgentPanel({ spans }: { spans: NormalizedSpan[] }) {
             {toolSpans.map((span) => (
               <tr key={span.span_id}>
                 <td>{span.span_id}</td>
-                <td>{span.status}</td>
+                <td data-tone={statusTone(span.status)}>{span.status}</td>
                 <td>
                   {span.provider_id ?? "unknown"} / {span.model_id ?? "unknown"}
                 </td>
@@ -167,7 +168,7 @@ export function TraceExplorerPage() {
                 </div>
                 <div>
                   <dt>Evaluation state</dt>
-                  <dd>{trace.evaluation_state}</dd>
+                  <dd data-tone={statusTone(trace.evaluation_state)}>{trace.evaluation_state}</dd>
                 </div>
                 <div>
                   <dt>Project / application</dt>
@@ -198,8 +199,8 @@ export function TraceExplorerPage() {
                       <tr key={span.span_id}>
                         <td>{span.span_id}</td>
                         <td>{span.parent_span_id ?? "none"}</td>
-                        <td>{span.operation_type}</td>
-                        <td>{span.status}</td>
+                        <td data-op={span.operation_type}>{span.operation_type}</td>
+                        <td data-tone={statusTone(span.status)}>{span.status}</td>
                         <td>
                           {span.provider_id ?? "unknown"} / {span.model_id ?? "unknown"}
                         </td>
@@ -237,7 +238,7 @@ export function TraceExplorerPage() {
                             {link.evaluation_id}
                           </Link>
                         </td>
-                        <td>{link.state}</td>
+                        <td data-tone={statusTone(link.state)}>{link.state}</td>
                         <td>{link.span_id ?? "none"}</td>
                         <td>{link.first_received_at}</td>
                         <td>{link.expires_at ?? "n/a"}</td>

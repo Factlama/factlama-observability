@@ -19,6 +19,7 @@ import { FilterBar } from "../components/FilterBar";
 import { WindowMeta } from "../components/WindowMeta";
 import { useApiConfig } from "../lib/apiConfig";
 import { useDashboardFilters } from "../lib/dashboardFilters";
+import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
 const PAGE_SIZE = 25;
@@ -88,8 +89,8 @@ export function EvaluationsListPage() {
                         {event.evaluation_id}
                       </Link>
                     </td>
-                    <td>{event.status}</td>
-                    <td>{event.verdict}</td>
+                    <td data-tone={statusTone(event.status)}>{event.status}</td>
+                    <td data-tone={statusTone(event.verdict)}>{event.verdict}</td>
                     <td>{event.calibration_class}</td>
                     <td>
                       {event.trace_id ? (

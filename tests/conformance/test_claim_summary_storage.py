@@ -461,3 +461,120 @@ async def test_aggregate_excludes_evaluations_outside_the_window(
     assert counts.supported_count == 0
     assert counts.evaluations_with_projection == 0
     assert counts.projection_available is False
+
+
+async def test_list_claim_findings_returns_one_row_per_claim_with_its_evaluation_id(
+    store: PostgresTelemetryStore,
+) -> None:
+    """`GET /v0.1/ai/claims`'s backing read: unlike `aggregate_claim_findings`,
+    each row carries the `evaluation_id` it belongs to, so a caller can
+    navigate from a count straight to the evaluation behind it."""
+    await store.record_reliability_event(
+        make_event(
+            event_id="evt-1",
+            evaluation_id="eval-1",
+            claim_summary=_summary({"c1": SUPPORTED, "c2": CONTRADICTED}),
+        )
+    )
+
+    page = await store.list_claim_findings(
+        TENANT_A, since=WINDOW["since"], until=WINDOW["until"], limit=10
+    )
+
+    assert page.next_position is None
+    assert {(row.claim_id, row.evaluation_id, row.status) for row in page.items} == {
+        ("c1", "eval-1", "SUPPORTED"),
+        ("c2", "eval-1", "CONTRADICTED"),
+    }
+
+
+async def test_list_claim_findings_is_scoped_by_tenant_and_project(
+    store: PostgresTelemetryStore,
+) -> None:
+    await store.record_reliability_event(
+        make_event(
+            event_id="evt-a",
+            evaluation_id="eval-a",
+            project_id="proj-a",
+            claim_summary=_summary({"c1": SUPPORTED}),
+        )
+    )
+    await store.record_reliability_event(
+        make_event(
+            event_id="evt-b",
+            evaluation_id="eval-b",
+            project_id="proj-b",
+            claim_summary=_summary({"c1": CONTRADICTED}),
+        )
+    )
+    await store.record_reliability_event(
+        make_event(
+            event_id="evt-other-tenant",
+            tenant_id="tenant-b",
+            evaluation_id="eval-c",
+            claim_summary=_summary({"c1": UNSUPPORTED}),
+        )
+    )
+
+    proj_a = await store.list_claim_findings(
+        TenantContext(tenant_id="tenant-a", project_id="proj-a"),
+        since=WINDOW["since"],
+        until=WINDOW["until"],
+        limit=10,
+    )
+    assert [row.status for row in proj_a.items] == ["SUPPORTED"]
+
+    tenant_wide = await store.list_claim_findings(
+        TENANT_A, since=WINDOW["since"], until=WINDOW["until"], limit=10
+    )
+    assert {row.status for row in tenant_wide.items} == {"SUPPORTED", "CONTRADICTED"}
+    # tenant-b's claim never appears in tenant-a's list.
+    assert all(row.evaluation_id != "eval-c" for row in tenant_wide.items)
+
+
+async def test_list_claim_findings_excludes_evaluations_outside_the_window(
+    store: PostgresTelemetryStore,
+) -> None:
+    old = (NOW - timedelta(days=3)).isoformat()
+    await store.record_reliability_event(
+        make_event(
+            event_id="evt-old",
+            evaluation_id="eval-old",
+            occurred_at=old,
+            claim_summary=_summary({"c1": SUPPORTED}),
+        )
+    )
+
+    page = await store.list_claim_findings(
+        TENANT_A, since=WINDOW["since"], until=WINDOW["until"], limit=10
+    )
+
+    assert page.items == []
+    assert page.next_position is None
+
+
+async def test_list_claim_findings_pagination_does_not_skip_or_duplicate(
+    store: PostgresTelemetryStore,
+) -> None:
+    for i in range(5):
+        await store.record_reliability_event(
+            make_event(
+                event_id=f"evt-{i}",
+                evaluation_id=f"eval-{i}",
+                claim_summary=_summary({f"c{i}": SUPPORTED}),
+            )
+        )
+
+    seen: list[str] = []
+    after: tuple[datetime, str] | None = None
+    for _ in range(10):  # bounded loop guard against an infinite-pagination bug
+        page = await store.list_claim_findings(
+            TENANT_A, since=WINDOW["since"], until=WINDOW["until"], limit=2, after=after
+        )
+        seen.extend(row.claim_id for row in page.items)
+        after = page.next_position
+        if after is None:
+            break
+
+    assert sorted(seen) == [f"c{i}" for i in range(5)]
+    assert len(seen) == len(set(seen))

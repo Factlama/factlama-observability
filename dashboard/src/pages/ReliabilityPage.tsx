@@ -22,16 +22,28 @@
  *
  * The claim section reports *unavailable* rather than zeros when no
  * producer in the window published a projection -- see `ClaimCounts`.
+ *
+ * `ClaimFindingsDrillDown` below is the one-row-per-claim answer to "which
+ * claim is behind this count": `GET /v0.1/ai/claims` (the same evaluation
+ * set `/v0.1/ai/claims/aggregates` sums over), carrying claim_id, status,
+ * rationale_code and the evaluation_id to navigate to -- still no claim
+ * text, evidence or free-form rationale, the ADR-022 boundary this page's
+ * own module docstring already names.
  */
+
+import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 
 import {
   getClaimAggregates,
   getEvaluationAggregates,
   getOverview,
+  listClaimFindings,
   listEvaluations,
 } from "../api/client";
 import type {
   ClaimAggregatesResponse,
+  ClaimFindingsListResponse,
   EvaluationAggregatesResponse,
   EvaluationsListResponse,
   OverviewResponse,
@@ -43,9 +55,11 @@ import { FilterBar } from "../components/FilterBar";
 import { WindowMeta } from "../components/WindowMeta";
 import { useApiConfig } from "../lib/apiConfig";
 import { useDashboardFilters } from "../lib/dashboardFilters";
+import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
 const EVALUATIONS_SAMPLE_LIMIT = 200;
+const CLAIM_FINDINGS_PAGE_SIZE = 25;
 
 function countBy<T extends string>(events: ReliabilityEvent[], pick: (event: ReliabilityEvent) => T) {
   const counts = new Map<T, number>();
@@ -62,7 +76,7 @@ function CoverageSummary({ data }: { data: OverviewResponse }) {
     <section aria-labelledby="reliability-coverage-heading">
       <h3 id="reliability-coverage-heading">Coverage</h3>
       <WindowMeta since={data.window.since} until={data.window.until} asOf={data.as_of} sampleCount={coverage.total_traces} />
-      <ul>
+      <ul className="coverage-list">
         <li>Total traces: {coverage.total_traces}</li>
         <li>Not evaluated: {coverage.not_evaluated_count}</li>
         <li>Pending: {coverage.pending_count}</li>
@@ -91,7 +105,7 @@ function VerdictAndEvaluatorBreakdown({ data }: { data: EvaluationsListResponse 
           <h4>By verdict</h4>
           <ul>
             {Array.from(byVerdict.entries()).map(([verdict, count]) => (
-              <li key={verdict}>
+              <li key={verdict} data-tone={statusTone(verdict)}>
                 {verdict}: {count}
               </li>
             ))}
@@ -101,7 +115,7 @@ function VerdictAndEvaluatorBreakdown({ data }: { data: EvaluationsListResponse 
           <h4>By status</h4>
           <ul>
             {Array.from(byStatus.entries()).map(([status, count]) => (
-              <li key={status}>
+              <li key={status} data-tone={statusTone(status)}>
                 {status}: {count}
               </li>
             ))}
@@ -180,6 +194,120 @@ function ClaimFindingSummary({ data }: { data: ClaimAggregatesResponse }) {
   );
 }
 
+function ClaimFindingsTable({ data }: { data: ClaimFindingsListResponse }) {
+  return (
+    <table>
+      <caption className="sr-only">Individual claim findings in this window</caption>
+      <thead>
+        <tr>
+          <th scope="col">Claim ID</th>
+          <th scope="col">Status</th>
+          <th scope="col">Rationale</th>
+          <th scope="col">Evaluation</th>
+        </tr>
+      </thead>
+      <tbody>
+        {data.items.map((item) => (
+          <tr key={`${item.evaluation_id}-${item.claim_id}`}>
+            <td>{item.claim_id}</td>
+            <td data-tone={statusTone(item.status)}>{item.status}</td>
+            <td>{item.rationale_code ?? "none"}</td>
+            <td>
+              <Link to={`/evaluations/${encodeURIComponent(item.evaluation_id)}`}>
+                {item.evaluation_id}
+              </Link>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function ClaimFindingsDrillDown({
+  baseUrl,
+  apiKey,
+  since,
+  until,
+  projectId,
+  applicationId,
+}: {
+  baseUrl: string;
+  apiKey: string;
+  since: string;
+  until: string;
+  projectId: string;
+  applicationId: string;
+}) {
+  const [cursor, setCursor] = useState<string | undefined>(undefined);
+  const [cursorHistory, setCursorHistory] = useState<(string | undefined)[]>([]);
+
+  useEffect(() => {
+    setCursor(undefined);
+    setCursorHistory([]);
+  }, [since, until, projectId, applicationId]);
+
+  const state = useQuery(
+    (signal) =>
+      listClaimFindings(
+        { baseUrl, apiKey },
+        { since, until, projectId, applicationId, limit: CLAIM_FINDINGS_PAGE_SIZE, cursor },
+        signal,
+      ),
+    [baseUrl, apiKey, since, until, projectId, applicationId, cursor],
+  );
+
+  return (
+    <section aria-labelledby="claim-findings-list-heading">
+      <h3 id="claim-findings-list-heading">Claim findings, by claim</h3>
+      <p>
+        Which claim is behind a count above, and which evaluation it belongs to -- still no claim
+        text, evidence or free-form rationale (ADR-022); only identity, status and a bounded
+        rationale code.
+      </p>
+      <AsyncSection
+        state={state}
+        isEmpty={(data) => data.items.length === 0}
+        emptyMessage="No claim findings in this window."
+        render={(data) => (
+          <>
+            <WindowMeta
+              since={data.window.since}
+              until={data.window.until}
+              asOf={data.as_of}
+              sampleCount={data.items.length}
+            />
+            <ClaimFindingsTable data={data} />
+            <nav aria-label="Claim findings pagination">
+              <button
+                type="button"
+                disabled={cursorHistory.length === 0}
+                onClick={() => {
+                  const previous = cursorHistory[cursorHistory.length - 1];
+                  setCursorHistory(cursorHistory.slice(0, -1));
+                  setCursor(previous);
+                }}
+              >
+                Previous page
+              </button>
+              <button
+                type="button"
+                disabled={!data.next_cursor}
+                onClick={() => {
+                  setCursorHistory([...cursorHistory, cursor]);
+                  setCursor(data.next_cursor ?? undefined);
+                }}
+              >
+                Next page
+              </button>
+            </nav>
+          </>
+        )}
+      />
+    </section>
+  );
+}
+
 export function ReliabilityPage() {
   const { baseUrl, apiKey } = useApiConfig();
   const filters = useDashboardFilters();
@@ -213,6 +341,14 @@ export function ReliabilityPage() {
       <h2 id="reliability-heading">Reliability</h2>
       <FilterBar filters={filters} />
       <AsyncSection state={claimsState} render={(data) => <ClaimFindingSummary data={data} />} />
+      <ClaimFindingsDrillDown
+        baseUrl={baseUrl}
+        apiKey={apiKey}
+        since={since}
+        until={until}
+        projectId={projectId}
+        applicationId={applicationId}
+      />
       <AsyncSection
         state={overviewState}
         isEmpty={(data) => data.metrics.reliability_coverage.total_traces === 0}

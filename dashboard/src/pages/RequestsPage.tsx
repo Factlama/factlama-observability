@@ -18,6 +18,7 @@ import { FilterBar } from "../components/FilterBar";
 import { WindowMeta } from "../components/WindowMeta";
 import { useApiConfig } from "../lib/apiConfig";
 import { useDashboardFilters } from "../lib/dashboardFilters";
+import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
 const PAGE_SIZE = 25;
@@ -78,8 +79,8 @@ export function RequestsPage() {
                   <tr key={span.span_id}>
                     <td>{span.started_at}</td>
                     <td>{span.span_id}</td>
-                    <td>{span.operation_type}</td>
-                    <td>{span.status}</td>
+                    <td data-op={span.operation_type}>{span.operation_type}</td>
+                    <td data-tone={statusTone(span.status)}>{span.status}</td>
                     <td>
                       {span.provider_id ?? "unknown"} / {span.model_id ?? "unknown"}
                     </td>

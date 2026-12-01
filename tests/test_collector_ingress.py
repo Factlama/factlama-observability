@@ -135,6 +135,31 @@ class TestAcceptanceAndDedup:
         assert response.status_code == 200
         assert response.json()["status"] == "accepted"
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("project_id", ""),
+            ("project_id", "p" * 129),
+            ("application_id", ""),
+            ("application_id", "a" * 129),
+        ],
+    )
+    def test_context_revision_scope_ids_must_match_canonical_bounds_at_ingress(
+        self, client: TestClient, store: FakeTelemetryStore, field: str, value: str
+    ) -> None:
+        body = {
+            **VALID_EVENT,
+            "event_id": f"invalid-{field}-{len(value)}",
+            "application_context_version": "ctx-2026.11",
+            "project_id": "project-a",
+            "application_id": "app-a",
+        }
+        body[field] = value
+        response = _post(client, body)
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+        assert store._events == {}
+
     def test_replay_of_same_event_is_a_no_op_success(self, client: TestClient) -> None:
         first = _post(client, VALID_EVENT)
         second = _post(client, VALID_EVENT)
