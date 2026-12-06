@@ -26,6 +26,12 @@ import { useApiConfig } from "../lib/apiConfig";
 import { statusTone } from "../lib/statusTone";
 import { useQuery } from "../lib/useQuery";
 
+const JUDGE_COVERAGE_LABELS = {
+  NOT_REQUIRED: "No judge required",
+  COMPLETE: "Complete",
+  INCOMPLETE: "Incomplete",
+};
+
 function ClaimFindings({
   data,
   evaluationId,
@@ -170,6 +176,23 @@ export function EvaluationDetailPage() {
               <dd>{event.application_context_version ?? "unknown"}</dd>
             </div>
             <div>
+              <dt>Judge coverage</dt>
+              <dd>
+                {event.judge_summary ? JUDGE_COVERAGE_LABELS[event.judge_summary.coverage] : "Unknown"}
+                {event.judge_summary && event.judge_summary.coverage !== "NOT_REQUIRED" && (
+                  <ul>
+                    <li>{event.judge_summary.judged} judged</li>
+                    <li>{event.judge_summary.unavailable} unavailable</li>
+                    {event.judge_summary.budget_exhausted > 0 && (
+                      <li>{event.judge_summary.budget_exhausted} ran out of budget</li>
+                    )}
+                    {event.judge_summary.failed > 0 && <li>{event.judge_summary.failed} failed</li>}
+                    {event.judge_summary.uncertain > 0 && <li>{event.judge_summary.uncertain} uncertain</li>}
+                  </ul>
+                )}
+              </dd>
+            </div>
+            <div>
               <dt>Trace</dt>
               <dd>
                 {event.trace_id ? (
@@ -180,7 +203,7 @@ export function EvaluationDetailPage() {
               </dd>
             </div>
             <div>
-              <dt>Usage</dt>
+              <dt>{event.judge_summary ? "Judge usage" : "Usage"}</dt>
               <dd>
                 tokens: {event.usage_summary.input_tokens ?? "unknown"} in /{" "}
                 {event.usage_summary.output_tokens ?? "unknown"} out &middot; cost:{" "}

@@ -340,6 +340,9 @@ def _event_to_row(event: ReliabilityEvent, received_at: datetime) -> dict[str, A
         "project_id": event.project_id,
         "application_id": event.application_id,
         "application_context_version": event.application_context_version,
+        "judge_summary_json": event.judge_summary.model_dump(mode="json")
+        if event.judge_summary is not None
+        else None,
         "interaction_id": event.interaction_id,
         "trace_id": event.trace_id,
         "span_id": event.span_id,
@@ -376,10 +379,11 @@ def _row_to_event(row: Any) -> ReliabilityEvent:
             if row.application_context_version is not None
             else {}
         ),
+        **({"judge_summary": row.judge_summary_json} if row.judge_summary_json is not None else {}),
         interaction_id=row.interaction_id,
         trace_id=row.trace_id,
         span_id=row.span_id,
-        occurred_at=row.occurred_at.isoformat(),
+        occurred_at=row.occurred_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         status=ResultStatus(row.status),
         verdict=OverallVerdict(row.verdict),
         scores={name: ScoreValue.model_validate(value) for name, value in row.scores_json.items()},

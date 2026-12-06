@@ -11,6 +11,7 @@ its own types.
 """
 
 from enum import Enum
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -172,6 +173,29 @@ class Usage(BaseModel):
     latency_ms: float | None = None
 
 
+_Count = Annotated[int, Field(strict=True, ge=0)]
+
+
+class JudgeSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mode: Literal["DETERMINISTIC_ONLY", "ESCALATE_ON_FINDING", "FORCE_LLM"]
+    coverage: Literal["NOT_REQUIRED", "COMPLETE", "INCOMPLETE"]
+    judged: _Count
+    unavailable: _Count
+    failed: _Count
+    uncertain: _Count
+    budget_exhausted: _Count
+
+    @model_validator(mode="after")
+    def validate_coverage(self) -> "JudgeSummary":
+        unfinished = self.unavailable + self.failed + self.uncertain
+        expected = "INCOMPLETE" if unfinished else ("COMPLETE" if self.judged else "NOT_REQUIRED")
+        if self.coverage != expected or self.budget_exhausted > self.unavailable:
+            raise ValueError("judge coverage and quota exhaustion must match the stage counts")
+        return self
+
+
 class ReliabilityEvent(BaseModel):
     """The event this repo's collector will ingest from Reliability's outbox."""
 
@@ -213,6 +237,7 @@ class ReliabilityEvent(BaseModel):
             "which consumers MUST render as unavailable, never as zero findings."
         ),
     )
+    judge_summary: JudgeSummary | None = None
 
     @model_validator(mode="after")
     def validate_schema_version(self) -> "ReliabilityEvent":
@@ -243,11 +268,11 @@ class ReliabilityEvent(BaseModel):
 
     @model_validator(mode="after")
     def validate_context_revision_scope(self) -> "ReliabilityEvent":
-        if self.application_context_version is not None and (
+        if (self.application_context_version is not None or self.judge_summary is not None) and (
             self.project_id is None or self.application_id is None
         ):
-            raise ValueError("application_context_version requires project_id and application_id")
-        if self.application_context_version is not None:
+            raise ValueError("ADR-026 metadata requires project_id and application_id")
+        if self.application_context_version is not None or self.judge_summary is not None:
             for field_name, value in (
                 ("project_id", self.project_id),
                 ("application_id", self.application_id),
@@ -255,8 +280,15 @@ class ReliabilityEvent(BaseModel):
                 if value is None or not 1 <= len(value) <= 128:
                     raise ValueError(
                         f"{field_name} must contain 1 to 128 characters when "
-                        "application_context_version is present"
+                        "ADR-026 metadata is present"
                     )
+        if self.judge_summary is not None and self.claim_summary is not None:
+            summary = self.judge_summary
+            if (
+                summary.judged + summary.unavailable + summary.failed + summary.uncertain
+                > self.claim_summary.total_claim_count
+            ):
+                raise ValueError("judge summary stages exceed the claim count")
         return self
 
     @model_validator(mode="before")
@@ -268,4 +300,6 @@ class ReliabilityEvent(BaseModel):
             and data["application_context_version"] is None
         ):
             raise ValueError("application_context_version must be omitted or a revision ID")
+        if isinstance(data, dict) and "judge_summary" in data and data["judge_summary"] is None:
+            raise ValueError("judge_summary must be omitted or a coverage object")
         return data
