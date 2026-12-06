@@ -43,6 +43,7 @@ reliability_events = Table(
     Column("project_id", String(128), nullable=True),
     Column("application_id", String(128), nullable=True),
     Column("application_context_version", String(128), nullable=True),
+    Column("judge_summary_json", JSONB(none_as_null=True), nullable=True),
     Column("interaction_id", String(128), nullable=True),
     Column("trace_id", String(128), nullable=True),
     Column("span_id", String(128), nullable=True),

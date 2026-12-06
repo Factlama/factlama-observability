@@ -102,11 +102,29 @@ describe("EvaluationDetailPage", () => {
     await waitFor(() => expect(screen.getByText("COMPLETED")).toBeInTheDocument());
     expect(screen.getByText("PASS")).toBeInTheDocument();
     expect(screen.getByText("ctx-2026.11")).toBeInTheDocument();
+    expect(screen.getByText("Unknown", { exact: true })).toBeInTheDocument();
     expect(screen.getByText("groundedness: 0.870")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "b".repeat(32) })).toHaveAttribute(
       "href",
       expect.stringContaining("/trace?traceId="),
     );
+  });
+
+  it("shows incomplete judge coverage and distinguishes quota denials from uncertain sends", async () => {
+    vi.mocked(fetch).mockImplementation(routeFetch({ event: {
+      ...EVENT_BODY,
+      judge_summary: {
+        mode: "FORCE_LLM", coverage: "INCOMPLETE", judged: 1, unavailable: 1,
+        failed: 0, uncertain: 1, budget_exhausted: 1,
+      },
+    } }));
+    renderAt("/evaluations/eval-1");
+
+    expect(await screen.findByText("Incomplete", { exact: false })).toBeInTheDocument();
+    expect(screen.getByText("1 judged")).toBeInTheDocument();
+    expect(screen.getByText("1 ran out of budget")).toBeInTheDocument();
+    expect(screen.getByText("1 uncertain")).toBeInTheDocument();
+    expect(screen.getByText("Judge usage")).toBeInTheDocument();
   });
 
   it("renders a not-found state for a missing evaluation", async () => {

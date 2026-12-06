@@ -61,6 +61,16 @@ export interface Usage {
   latency_ms?: number | null;
 }
 
+export interface JudgeSummary {
+  mode: "DETERMINISTIC_ONLY" | "ESCALATE_ON_FINDING" | "FORCE_LLM";
+  coverage: "NOT_REQUIRED" | "COMPLETE" | "INCOMPLETE";
+  judged: number;
+  unavailable: number;
+  failed: number;
+  uncertain: number;
+  budget_exhausted: number;
+}
+
 export interface ReliabilityEvent {
   schema_version: string;
   event_id: string;
@@ -81,6 +91,7 @@ export interface ReliabilityEvent {
   calibration_classes?: string[] | null;
   qualification_status: QualificationStatusOrMixed;
   usage_summary: Usage;
+  judge_summary?: JudgeSummary;
 }
 
 export interface ListWindow {
