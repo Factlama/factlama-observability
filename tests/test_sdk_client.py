@@ -16,7 +16,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 
 from sdk.client import FactLamaClient
 from sdk.config import FactLamaConfig
-from sdk.errors import VerificationSubmitError
+from sdk.errors import FactLamaConfigError, VerificationSubmitError
+from sdk.judge import JUDGE_REQUEST_FIELDS
 
 RELIABILITY_URL = "http://reliability.test"
 COLLECTOR_URL = "http://collector.test"
@@ -69,6 +70,83 @@ def _verify_response() -> httpx.Response:
             "status": "PASS",
         },
     )
+
+
+_JUDGE_ENV = "FACTLAMA_APPLICATION_JUDGE_PROFILE"
+_JUDGE_PROFILE = {
+    "profile_id": "claude-test",
+    "configuration_version": "v1",
+    "credential_ref": "test-credential",
+}
+_FORCE_PROFILE = json.dumps({**_JUDGE_PROFILE, "force_judge_call": True})
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["sync", "queued"])
+@pytest.mark.parametrize(
+    ("setting", "controls", "expected"),
+    [
+        (None, {}, {}),
+        (json.dumps(_JUDGE_PROFILE), {}, {"judge_profile": _JUDGE_PROFILE}),
+        (_FORCE_PROFILE, {}, {"judge_profile": _JUDGE_PROFILE, "force_judge_call": True}),
+        (
+            _FORCE_PROFILE,
+            {"force_judge_call": False},
+            {"judge_profile": _JUDGE_PROFILE, "force_judge_call": False},
+        ),
+        ("off", {"force_judge_call": True}, {"disable_judge_call": True, "force_judge_call": True}),
+        ("invalid", {"disable_judge_call": True}, {"disable_judge_call": True}),
+        ("invalid", {"judge_profile": _JUDGE_PROFILE}, {"judge_profile": _JUDGE_PROFILE}),
+    ],
+)
+def test_judge_configuration_at_verification_call(
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+    setting: str | None,
+    controls: dict[str, object],
+    expected: dict[str, object],
+) -> None:
+    if setting is None:
+        monkeypatch.delenv(_JUDGE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(_JUDGE_ENV, setting)
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append({key: body[key] for key in JUDGE_REQUEST_FIELDS if key in body})
+        return _submit_response() if queued else _verify_response()
+
+    request = {**_request_body(), **controls}
+    client = _client_with_config(_config(capture_mode="NONE"), handler)
+    if queued:
+        job = client.submit_verification(request, idempotency_key="judge-1")
+        assert job.judge_controls == expected
+    else:
+        client.verify(request)
+
+    assert seen == [expected]
+    assert request == {**_request_body(), **controls}
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["sync", "queued"])
+@pytest.mark.parametrize(
+    "setting",
+    ["", "null", "{}", json.dumps({**_JUDGE_PROFILE, "force_judge_call": "true"})],
+)
+def test_invalid_judge_configuration_sends_no_request(
+    monkeypatch: pytest.MonkeyPatch, queued: bool, setting: str
+) -> None:
+    monkeypatch.setenv(_JUDGE_ENV, setting)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("invalid setting must not reach the network")
+
+    client = _client(handler)
+    with pytest.raises(FactLamaConfigError, match=_JUDGE_ENV):
+        if queued:
+            client.submit_verification(_request_body(), idempotency_key="judge-1")
+        else:
+            client.verify(_request_body())
 
 
 class TestSubmitVerification:

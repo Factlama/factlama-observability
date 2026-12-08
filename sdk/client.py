@@ -46,7 +46,7 @@ import logging
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -55,6 +55,7 @@ import httpx
 from sdk.config import FactLamaConfig
 from sdk.errors import VerificationSubmitError
 from sdk.ids import new_interaction_id, new_span_id, new_trace_id
+from sdk.judge import JUDGE_REQUEST_FIELDS, judge_request_defaults
 from sdk.otlp_export import SpanData, export_span
 from sdk.queue import BoundedSpanQueue
 from sdk.spans import LLMSpan, RetrievalSpan, ToolSpan
@@ -94,6 +95,7 @@ class VerificationJobHandle:
     span_id: str
     interaction_id: str
     raw: dict[str, Any]
+    judge_controls: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -303,6 +305,7 @@ class FactLamaClient:
         interaction_id = request.get("interaction_id") or new_interaction_id()
         body = {
             **request,
+            **judge_request_defaults(request),
             "trace_id": trace_id,
             "span_id": span_id,
             "interaction_id": interaction_id,
@@ -380,6 +383,7 @@ class FactLamaClient:
         interaction_id = request.get("interaction_id") or new_interaction_id()
         body = {
             **request,
+            **judge_request_defaults(request),
             "trace_id": trace_id,
             "span_id": span_id,
             "interaction_id": interaction_id,
@@ -411,6 +415,7 @@ class FactLamaClient:
                 span_id=span_id,
                 interaction_id=interaction_id,
                 raw=raw,
+                judge_controls={key: body[key] for key in JUDGE_REQUEST_FIELDS if key in body},
             )
         except httpx.HTTPError as exc:
             raise VerificationSubmitError(f"submit_verification failed: {exc}") from exc
